@@ -5,14 +5,15 @@
   sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--all-terms]
   sieve cast "wording" ... --out FILE.json [-n 60]     candidates + lineage + threads, as JSON
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
-  sieve tree FILE / sieve show FILE LINE
+  sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
+  sieve run-dir SLUG                   create a folder for one sieve run and print its path
   sieve install-skill [--project DIR]  install the Claude Code skill (default: ~/.claude/skills/sieve)
 
 Matching is by word. Give several wordings of one question: results are fused by reciprocal rank, so
 documents that several wordings agree on rise. See README.md.
 """
-import argparse, collections, datetime, json, os, shutil, sqlite3, sys
+import argparse, collections, datetime, json, os, re, shutil, sqlite3, sys
 from pathlib import Path
 
 from . import core
@@ -58,8 +59,8 @@ def cmd_find(c, a):
         which = f", wordings {','.join(str(q + 1) for q, _ in by)}" if multi else ""
         print(f"\n{path.replace(core.HOME, '~')}  ({datetime.date.fromtimestamp(mt)}, {hits} section hits{which})")
         print(f"   [{core.tag(core.lineage(c, path))}]")
-        for crumb, title, line, snip in ss[:2]:
-            print(f"   :{line}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
+        for crumb, title, line, snip, num in ss[:2]:
+            print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
             print("      " + " ".join(snip.split())[:260])
     shown = {r[0] for r in ranked[:a.n]}
     rest = collections.Counter(core.group(r[0]) for r in ranked[:200] if r[0] not in shown)
@@ -107,6 +108,26 @@ def cmd_lineage(c, path):
                 print(f"     {core.short(p)}:{n}  {t[:150]}")
 
 
+def show_section(secs, where):
+    """Print section #N, or the section holding a line. Minified HTML and one-line JSON put many sections on
+    one line; then the first is printed with a note listing the others' numbers."""
+    w = where.strip()
+    if w.startswith("#"):
+        k = int(w[1:])
+        if not 1 <= k <= len(secs):
+            raise SystemExit(f"sieve: no section #{k} (this file has {len(secs)})")
+        print(secs[k - 1][3])
+        return
+    line = int(w)
+    start = max(x[2] for x in secs if x[2] <= line) if any(x[2] <= line for x in secs) else secs[0][2]
+    tied = [k for k, x in enumerate(secs, 1) if x[2] == start]
+    print(secs[tied[0] - 1][3])
+    if len(tied) > 1:
+        shown = ", ".join(f"#{k}" for k in tied[:12]) + (" …" if len(tied) > 12 else "")
+        print(f"\n[sieve: {len(tied)} sections start on line {start} ({shown}); this is #{tied[0]}. "
+              f"Use `sieve show FILE '#N'` for another.]", file=sys.stderr)
+
+
 def cmd_doctor():
     cfg, ok = core.CFG, True
     print(f"python {sys.version.split()[0]} · sqlite {sqlite3.sqlite_version}")
@@ -121,11 +142,40 @@ def cmd_doctor():
     for r in cfg.roots:
         print(f"  root {r} {'' if os.path.isdir(r) else '(MISSING)'}")
     print(f"index: {cfg.index} {'(exists, %.0f MB)' % (cfg.index.stat().st_size / 1e6) if cfg.index.exists() else '(not built yet)'}")
-    print(f"reports: {cfg.reports_dir}")
+    print(f"reports: {cfg.reports_dir} {'' if _writable(cfg.reports_dir) else '(not writable from here: `sieve run-dir` will use ./.sieve/runs)'}")
     for where in (Path.home() / ".claude" / "skills" / "sieve", Path.cwd() / ".claude" / "skills" / "sieve"):
         if (where / "SKILL.md").exists():
             print(f"skill: {where}")
     print("ok" if ok else "problems above")
+
+
+def _writable(folder):
+    """Can this process create files under `folder`? (Agent sandboxes often allow only the project folder.)"""
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        probe = Path(folder) / ".sieve-write-test"
+        probe.write_text("")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def cmd_run_dir(a):
+    """Create the folder for one sieve run and print its path: the reports folder when it can be written,
+    otherwise ./.sieve/runs in the current folder (inside a sandboxed agent session, usually the project)."""
+    slug = re.sub(r"[^a-z0-9]+", "-", a.slug.lower()).strip("-")[:60] or "run"
+    name = f"{datetime.date.today().isoformat()}-{slug}"
+    for base in (core.CFG.reports_dir, Path.cwd() / ".sieve" / "runs"):
+        run = Path(base) / name
+        k = 2
+        while run.exists():
+            run, k = Path(base) / f"{name}-{k}", k + 1
+        if _writable(base):
+            run.mkdir(parents=True)
+            print(run)
+            return
+    raise SystemExit("sieve: neither the reports folder nor ./.sieve/runs can be written from here")
 
 
 def cmd_install_skill(a):
@@ -154,10 +204,13 @@ def main(argv=None):
     ca.add_argument("--since")
     li = sp.add_parser("lineage", help="where a document sits relative to its evidence"); li.add_argument("file")
     t = sp.add_parser("tree", help="section outline with line numbers"); t.add_argument("file")
-    s = sp.add_parser("show", help="the section holding a line"); s.add_argument("file"); s.add_argument("line", type=int)
+    s = sp.add_parser("show", help="the section holding a line, or section #N")
+    s.add_argument("file"); s.add_argument("where", help="a line number, or #N for the N-th section (see tree)")
     b = sp.add_parser("build", help="update the index"); b.add_argument("--full", action="store_true")
     sp.add_parser("stats", help="indexed documents by area")
     sp.add_parser("doctor", help="check the install")
+    rd = sp.add_parser("run-dir", help="create a folder for one sieve run and print its path")
+    rd.add_argument("slug")
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
     a = ap.parse_args(argv)
@@ -170,14 +223,16 @@ def main(argv=None):
         return cmd_doctor()
     if a.cmd == "install-skill":
         return cmd_install_skill(a)
+    if a.cmd == "run-dir":
+        return cmd_run_dir(a)
     if a.cmd in ("tree", "show"):
         fp = Path(a.file).expanduser()
         secs = doc_sections(str(fp), fp.read_text(errors="replace"))
         if a.cmd == "tree":
-            for crumb, title, line, body in secs:
-                print(f"{line:6d} {'  ' * (crumb.count(' > ') + 1 if crumb else 0)}{title}  [{len(body.split())}w]")
+            for k, (crumb, title, line, body) in enumerate(secs, 1):
+                print(f"#{k:<4d}{line:6d} {'  ' * (crumb.count(' > ') + 1 if crumb else 0)}{title}  [{len(body.split())}w]")
         else:
-            print(max((x for x in secs if x[2] <= a.line), key=lambda x: x[2])[3])
+            show_section(secs, a.where)
         return
     c, writable = core.connect()
     if a.cmd == "build":

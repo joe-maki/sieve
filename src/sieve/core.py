@@ -250,8 +250,13 @@ def load_docs(c):
     _DOCS.update(p for (p,) in c.execute("select path from docs"))
 
 
+PROSE = {".md", ".markdown", ".html", ".htm", ".rst", ".org"}
+
+
 def kind_of(path):
-    if path in _DOCS:
+    """doc / data / code / dir / other. An indexed prose file (markdown, HTML, ...) is a document even where
+    its extension usually means data; indexed JSON, YAML, TOML and text stay data: they are records."""
+    if path in _DOCS and os.path.splitext(path)[1].lower() in PROSE:
         return "doc"
     if os.path.isdir(path):
         return "dir"
@@ -389,7 +394,10 @@ def lineage(c, path, depth=3):
     # Role from the mix of what a document points at, not from its name: mostly other documents means
     # it synthesises; data cited or sitting beside it, with few documents, means near-data. Where a
     # document sits says nothing about whether its claims are right: the sieve's readers judge that.
-    role = "synthesis" if n_docs >= 3 and n_docs > n_data else "near-data" if grounded else "note"
+    if kind_of(path) == "data":                       # an indexed results file, config or log is the data itself
+        role, hops, chain = "data", 0, [path]
+    else:
+        role = "synthesis" if n_docs >= 3 and n_docs > n_data else "near-data" if grounded else "note"
     return {"path": path, "role": role, "hops_to_data": hops, "chain_to_data": chain,
             "cites": {k: sorted(v) for k, v in cites.items()},
             "cited_by": cited_by, "beside": dict(near), "beside_data": near_names["data"][:20],
@@ -399,7 +407,9 @@ def lineage(c, path, depth=3):
 def tag(lin):
     """One-line lineage label for a search result."""
     bits = [lin["role"]]
-    if lin["hops_to_data"] == 0:
+    if lin["role"] == "data":
+        bits.append("a data file itself")
+    elif lin["hops_to_data"] == 0:
         bits.append(f"data: {len(lin['cites'].get('data', []))} cited, {lin['beside'].get('data', 0)} beside")
     elif lin["hops_to_data"]:
         bits.append(f"{lin['hops_to_data']} hop{'s' if lin['hops_to_data'] > 1 else ''} to data")
@@ -417,7 +427,7 @@ def tag(lin):
 # ---------- ranking ----------
 
 def rank(c, query, within="", since=None, all_terms=False):
-    """Ranked documents for one wording: [(path, mtime, n_section_hits, [(crumb, title, line, snippet)])]
+    """Ranked documents for one wording: [(path, mtime, n_section_hits, [(crumb, title, line, snippet, number)])]
     plus whether the section cap was reached. A document ranks by its best section."""
     words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', query)]
     if not words:
@@ -426,19 +436,20 @@ def rank(c, query, within="", since=None, all_terms=False):
     since = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
         if since else 0
     rows = c.execute(
-        "select d.path,d.mtime,d.sha,s.crumb,s.title,s.line,snippet(fts,3,'«','»','…',18) "
+        "select d.path,d.mtime,d.sha,s.crumb,s.title,s.line,snippet(fts,3,'«','»','…',18),"
+        "s.id-(select min(id) from secs where doc=s.doc)+1 "
         "from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
         "where fts match ? and d.path like ? and d.mtime>=? "
         f"order by bm25(fts,{','.join(map(str, BM25_W))}) limit {SECTION_CAP}",
         (q, f"%{within}%", float(since))).fetchall()
     docs, shas = collections.OrderedDict(), set()
-    for path, mt, sha, crumb, title, line, snip in rows:
+    for path, mt, sha, crumb, title, line, snip, num in rows:
         if path not in docs:
             if sha in shas:          # identical copy elsewhere
                 continue
             shas.add(sha)
             docs[path] = (mt, [])
-        docs[path][1].append((crumb, title, line, snip))
+        docs[path][1].append((crumb, title, line, snip, num))
     return [(p, mt, len(ss), ss) for p, (mt, ss) in docs.items()], len(rows) == SECTION_CAP
 
 
@@ -517,8 +528,8 @@ def cast(c, queries, n=60, within="", since=None):
         cands.append({
             "rank": r, "path": p, "modified": str(datetime.date.fromtimestamp(mt)), "score": round(sc, 5),
             "hit_by": [{"wording": qi, "rank": rk} for qi, rk in hits],
-            "sections": [{"line": ln, "crumb": cr, "title": t, "snippet": " ".join(sn.split())}
-                         for cr, t, ln, sn in ss[:3]],
+            "sections": [{"section": k, "line": ln, "crumb": cr, "title": t, "snippet": " ".join(sn.split())}
+                         for cr, t, ln, sn, k in ss[:3]],
             "thread": tid[p], "tag": tag(lin),
             "lineage": {**lin,
                         "cited_by": [{"path": q, "line": ln, "text": tx} for q, ln, tx in lin["cited_by"][:25]],

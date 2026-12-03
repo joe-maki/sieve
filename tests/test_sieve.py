@@ -133,6 +133,28 @@ class Collection(unittest.TestCase):
         self.assertTrue(b["status_in_citing"])                # "superseded" beside a link to it
         self.assertEqual(core.kind_of(os.path.join(self.root, "exp-a/REVIEW.html")), "doc")
         self.assertEqual(core.kind_of(os.path.join(self.root, "exp-a/outputs/1.txt")), "data")
+        res = os.path.join(self.root, "exp-a/results.json")             # indexed, but still data
+        self.assertEqual(core.kind_of(res), "data")
+        self.assertEqual(core.lineage(self.c, res)["role"], "data")
+        self.assertEqual(core.lineage(self.c, res)["hops_to_data"], 0)
+
+    def test_section_numbers(self):
+        import io, contextlib
+        from sieve import cli
+        ranked, _ = core.rank(self.c, "speed laptop")
+        crumb, title, line, snip, num = ranked[0][3][0]
+        self.assertEqual((title, num), ("Speed result", 1))
+        html = write(self.root, "exp-a/min.html", "<h1>One</h1><p>alpha</p><h1>Two</h1><p>beta</p>")  # one line
+        secs = doc_sections(html, open(html).read())
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cli.show_section(secs, "1")
+        self.assertIn("alpha", out.getvalue())
+        self.assertIn("#2", err.getvalue())                     # says another section starts on that line
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.show_section(secs, "#2")
+        self.assertIn("beta", out.getvalue())
 
     def test_threads(self):
         self.assertEqual(core.thread_of(os.path.join(self.root, "exp-a/sub/deep.md")),

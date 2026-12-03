@@ -43,8 +43,8 @@ Keep the user's own wording as one of them; it's the sharpest when they remember
 
 ```
 sieve find "user's words" "technical wording" "write-up wording" "concrete guess" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD]
-sieve show FILE LINE        # the section a hit points at
-sieve tree FILE             # outline of a long document
+sieve show FILE LINE        # the section a hit points at (or `sieve show FILE '#N'`, section N)
+sieve tree FILE             # outline: section numbers, lines, titles
 sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words
 ```
 
@@ -62,8 +62,9 @@ Use it when the user wants the important related findings, ranked and grounded, 
 main conversation small: stages 1–2 write files, stages 3–5 run in subagents, and you read only their short replies
 and the final report. If you cannot start subagents, run stages 3–5 yourself with a smaller `-n`.
 
-**Set up.** Run `sieve doctor`; its `reports:` line is the reports folder. Make a run folder
-`<reports>/<YYYY-MM-DD>-<short-slug>/` (call it RUN). Everything for this run goes there.
+**Set up.** `sieve run-dir "short slug"` creates the folder for this run and prints its path (call it RUN).
+It uses the reports folder, or `./.sieve/runs/` in the current folder when the reports folder can't be written
+(sandboxed sessions). Everything for this run goes in RUN; tell the user where it is.
 
 **Stages 1–2: cast and map.** Write 5–8 wordings that together cover the question's facets, then:
 ```

@@ -49,7 +49,7 @@ sieve find "wording" ["another wording" ...]   ranked documents, best sections, 
      -n 30  --in PATH_PART  --since 2026-01-01  --all-terms
 sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
                           citation path to data, status words
-sieve show FILE LINE      the section holding that line      sieve tree FILE   section outline
+sieve show FILE LINE|#N   the section holding that line, or section N      sieve tree FILE   outline
 sieve cast "w1" "w2" ... --out run.json [-n 60]   candidates + lineage + threads as JSON (sieve stages 1-2)
 sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
 ```
@@ -68,19 +68,22 @@ Example result:
 - **Sections.** Each document is split into sections (markdown and HTML headings; top-level keys in YAML,
   TOML and JSON, with JSON flattened to `a.b.c: value` lines so names and numbers are searchable; long text in
   80-line blocks). SQLite FTS5 ranks sections with BM25 and English stemming; a document ranks by its best section.
+  Sections are numbered (`#1`, `#2`, ...) as well as given a line, because minified HTML and one-line JSON put many
+  sections on the same line: `sieve show FILE '#N'` always finds the right one.
 - **Several wordings.** Matching is by word, so meaning comes from asking several ways. Results for each
   wording are fused by reciprocal rank (score = sum of 1/(60 + rank)), so documents several wordings agree on
   rise. The skill has Claude write the wordings in the vocabulary documents tend to use.
 - **Lineage.** References in a document (markdown links, backticked paths, bare paths and file names) count
   only when they resolve to a file that exists: relative to the document's folder and each folder above it up to
   its root. A bare name never jumps to another root, and nothing outside your home folder counts. From those
-  links and the files beside each document, sieve works out a role (`near-data`, `synthesis`, `note`), the
+  links and the files beside each document, sieve works out a role (`near-data`, `synthesis`, `note`, or
+  `data` for an indexed results file, config or log, which is the data itself), the
   fewest citation steps to data, who cites it, and status words (superseded, deprecated, retired, ...) on the
   lines of other documents that link to it. Roles describe position, never correctness.
 - **Datasets aren't documents.** A folder with more than 50 files of one non-markdown type, or with 16+
   subfolders of which 80% hold that type (one folder per item, the usual shape of batch output), is treated as a
-  dataset: its files aren't searched, but lineage counts them as data. Indexed files count as documents in
-  lineage whatever their extension, so an HTML report is a document and an HTML page in a scraped corpus is data.
+  dataset: its files aren't searched, but lineage counts them as data. An indexed markdown or HTML file is a
+  document in lineage; indexed JSON, YAML, TOML and text are searched but stay data.
 - **Threads.** `cast` groups candidates by unit of work: the highest folder that sits directly inside a
   "container" (a root, or a folder with 15+ subfolders). Links aren't used to group, because index and registry
   documents link to everything.
@@ -96,7 +99,8 @@ Example result:
 
 Every claim carries a label: `verified-in-data`, `matches-record`, `source-only`, `contradicted`,
 `needs-computation` or `unchecked`. Spot-checks only retrieve: they read and grep existing files and never run
-code or compute new numbers. Each run's files go to `~/.local/share/sieve/reports/<date>-<slug>/`; reports carry
+code or compute new numbers. `sieve run-dir SLUG` makes each run's folder: `~/.local/share/sieve/reports/<date>-<slug>/`,
+or `./.sieve/runs/` in the current project when a sandboxed session can't write there. Reports carry
 `derived: true` so they're never mistaken for sources. Only the stage replies and the report reach the main
 conversation, so a sieve over hundreds of documents stays small in context.
 
@@ -146,8 +150,13 @@ statistics without a model (pseudo-relevance feedback, co-occurrence expansion) 
 
 Those numbers index markdown only. With the default formats (8,600 more HTML, JSON, YAML, TOML and text files
 in the same folders after dataset folders are left out), fused search puts 33 of the 48 markdown targets in the
-top 15 instead of 35 (MRR 0.39 instead of 0.43): the extra files compete with the targets. The check has no
-non-markdown targets, so it shows the cost of the extra formats, not their benefit. If you only want markdown, set
+top 15 instead of 35 (MRR 0.39 instead of 0.43): the extra files compete with the targets.
+
+The benefit, measured the same way on 24 non-markdown targets (8 HTML, 6 JSON, 5 YAML/TOML, 5 text; 8 per kind):
+with markdown only none can be found; with the default formats, the query alone puts 9 in the top 15, and with
+five rewordings 12 are in the top 15 and all 24 are found somewhere. Queries that share words with the file do
+well (8 of 8 in the top 15); fully reworded queries for terse data files mostly don't (1 of 8), because a JSON
+value like `recall 0.667` shares no words with "two thirds". If you only want markdown, set
 `"doc_exts": [".md", ".markdown"]`.
 
 Links, judged by an agent that read each line in context: 57 of 60 randomly sampled resolved links pointed at the

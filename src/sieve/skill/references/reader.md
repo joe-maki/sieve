@@ -14,8 +14,9 @@ cards. You find and transcribe; you never run code, scripts or experiments, and 
        if c['thread'] in T: print(c['rank'], c['tag'], c['path'], [s['line'] for s in c['sections']])" CAST.json 3,7
    ```
 2. **Read from the bottom up**: `near-data` documents first, then `note`, then `synthesis`. Within each, newest
-   first. Start at the matched lines; `sieve show FILE LINE` prints a whole section and `sieve tree FILE` an
-   outline, or use grep/sed if you prefer. Find the result, conclusion, decision and caveat sections. Read what
+   first. Start at the matched sections: `sieve show FILE '#N'` prints section N (each cast section has a
+   `section` number; prefer it to the line, since minified HTML and one-line JSON put many sections on one
+   line), and `sieve tree FILE` prints the outline. grep/sed are fine too. Find the result, conclusion, decision and caveat sections. Read what
    the question needs; don't read huge files whole. Keep track of what you read, skimmed and didn't open.
 3. Turn each relevant, specific finding into a card. One claim per card. Copy numbers exactly as written.
 4. For every finding that comes from a **record** (a run log, an experiment report, a results file, a review

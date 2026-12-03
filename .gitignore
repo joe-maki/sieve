@@ -5,3 +5,4 @@ dist/
 .venv/
 *.sqlite
 eval/private/
+.sieve/

@@ -8,7 +8,7 @@ from JSON/CSV. Never run scripts or experiments, never call models or the networ
 - card ids to check; the cards file paths; your output path `checks-<n>.json`.
 
 ## For each claim
-1. Read the card and its source section (`sieve show FILE LINE`).
+1. Read the card and its source section (`sieve show FILE LINE`, or `sieve show FILE '#N'`).
 2. Find candidate records, nearest first:
    - files the card lists under `evidence`, and `sieve lineage FILE` for the source (data it cites, data beside it);
    - documents the source cites that sit closer to data (`near-data`);
