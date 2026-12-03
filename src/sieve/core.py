@@ -1,0 +1,536 @@
+"""Index, search and lineage. Standard library only; no network (an audit hook blocks sockets)."""
+import collections, datetime, fnmatch, hashlib, json, os, re, sqlite3, sys, time
+from pathlib import Path
+
+from .formats import MARKDOWN, doc_sections
+
+
+def _no_network(event, _args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
+        raise RuntimeError(f"sieve is offline by design; blocked {event}")
+
+
+sys.addaudithook(_no_network)
+
+HOME = str(Path.home())
+CONFIG_PATH = Path(os.environ.get("SIEVE_CONFIG") or
+                   Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sieve" / "config.json")
+DEFAULT_INDEX = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sieve" / "index.sqlite"
+DEFAULT_REPORTS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "sieve" / "reports"
+
+DEFAULTS = {
+    "roots": [],
+    # plain-text formats LLM workflows write; Office files and binaries are never read
+    "doc_exts": [".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org", ".yaml", ".yml", ".toml", ".json"],
+    # a folder holding more than this many non-markdown files of one type is a dataset (a corpus, a batch of
+    # model outputs): its files are not searched, though lineage still counts them as data
+    "bulk_threshold": 50,
+    "skip_dir_names": ["node_modules", ".git", ".hg", ".svn", ".venv", "venv", "env", "site-packages", "dist",
+                       "build", "__pycache__", ".cache", ".next", ".tox", ".mypy_cache", ".pytest_cache", "target"],
+    # [{"why": "label", "globs": ["/abs/path/*"], "keep_names_re": "^(README|REPORT)[^/]*\\.md$"}]
+    "skip": [],
+    "max_bytes": 2_000_000,
+    "container_subdirs": 15,
+    "index": str(DEFAULT_INDEX),
+    "reports_dir": str(DEFAULT_REPORTS),
+}
+BM25_W = (2.0, 1.5, 4.0, 1.0)                        # path, breadcrumb, title, body
+RRF_K = 60                                           # the usual reciprocal-rank-fusion constant
+SECTION_CAP = 4000
+KINDS = {"doc": [".md", ".markdown", ".rst", ".org"],
+         "data": [".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".parquet", ".feather", ".arrow", ".xlsx", ".xls",
+                  ".ods", ".sqlite", ".db", ".duckdb", ".npy", ".npz", ".pkl", ".pickle", ".h5", ".hdf5",
+                  ".log", ".out", ".txt", ".html", ".xml", ".yaml", ".yml"],
+         "code": [".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".r", ".ipynb", ".sql", ".rb", ".go",
+                  ".rs", ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".scad", ".lua"]}
+STATUS_DEFAULT = (r"\b(supersed\w*|deprecat\w*|obsolete|retired|retract\w*|invalidat\w*|outdated|replaced by|"
+                  r"no longer (?:valid|true|current|used|holds)|do not use|don't use|out of date)\b")
+
+
+class Config:
+    def __init__(self, path=CONFIG_PATH):
+        self.path = Path(path)
+        user = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.data = {**DEFAULTS, **user}
+        d = self.data
+        self.roots = [os.path.normpath(os.path.expanduser(r)) for r in d["roots"]]
+        self.index = Path(os.path.expanduser(os.environ.get("SIEVE_INDEX") or d["index"]))
+        self.reports_dir = Path(os.path.expanduser(d["reports_dir"]))
+        kinds = {**KINDS, **d.get("kinds", {})}
+        self.ext_kind = {e: k for k, es in kinds.items() for e in es}
+        self.status_re = re.compile(d.get("status_regex", STATUS_DEFAULT), re.I)
+        self.skip = [{"why": s.get("why", "skipped"), "globs": [os.path.expanduser(g) for g in s["globs"]],
+                      "keep": re.compile(s["keep_names_re"]) if s.get("keep_names_re") else None}
+                     for s in d["skip"]]
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        user = {k: v for k, v in self.data.items() if k not in DEFAULTS or v != DEFAULTS[k] or k == "roots"}
+        self.path.write_text(json.dumps(user, indent=2) + "\n")
+
+
+CFG = Config()
+
+
+def reload(path=None):
+    """Re-read the config (tests and `sieve init` use this)."""
+    global CFG
+    CFG = Config(path or CONFIG_PATH)
+    _SUBDIRS.clear()
+    return CFG
+
+
+# ---------- index ----------
+
+SCHEMA = """
+  create table if not exists docs(id integer primary key, path text unique, mtime real, size int, sha text);
+  create table if not exists secs(id integer primary key, doc int, crumb text, title text, line int);
+  create index if not exists secs_doc on secs(doc);
+  create virtual table if not exists fts using fts5(path, crumb, title, body, tokenize='porter unicode61');
+  create table if not exists links(doc int, line int, raw text, target text, ctx text);
+  create index if not exists links_doc on links(doc);
+  create index if not exists links_target on links(target);
+  create table if not exists linkdone(doc integer primary key);"""
+
+
+def connect():
+    """Open the index read-write, or read-only when its folder can't be written (e.g. inside an agent
+    sandbox). Returns (connection, writable)."""
+    try:
+        CFG.index.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(CFG.index, timeout=60)
+        c.executescript(SCHEMA)
+        return c, True
+    except (sqlite3.OperationalError, OSError) as e:
+        if CFG.index.exists():
+            return sqlite3.connect(f"file:{CFG.index}?mode=ro", uri=True), False
+        raise SystemExit(f"sieve: cannot create the index at {CFG.index} ({e}). Run `sieve build` where that "
+                         f"folder is writable, or set \"index\" in {CFG.path}.")
+
+
+def _wide_dataset_exts(dp, dn):
+    """Types that make a folder a wide dataset: 16+ subfolders, at least 80% of which directly hold files of
+    that type (one folder per item, the usual shape of batch model output). Markdown never counts."""
+    if len(dn) < 16:
+        return set()
+    has = collections.Counter()
+    for d in dn:
+        has.update({os.path.splitext(e.name)[1].lower() for e in _scan(os.path.join(dp, d)) if e.is_file()})
+    return {x for x, k in has.items() if x and x not in MARKDOWN and k >= 0.8 * len(dn)}
+
+
+def candidates(skipped):
+    exts = tuple(CFG.data["doc_exts"])
+    for root in CFG.roots:
+        if not os.path.isdir(root):
+            print(f"warning: root missing: {root}", file=sys.stderr)
+            continue
+        bulk = {}                                   # folder -> types treated as data in its subtree
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if d not in CFG.data["skip_dir_names"]]
+            bulk[dp] = bulk.get(os.path.dirname(dp), set()) | _wide_dataset_exts(dp, dn)
+            per_ext = collections.Counter(os.path.splitext(f)[1].lower() for f in fn)
+            for f in fn:
+                if not f.endswith(exts):
+                    continue
+                ext = os.path.splitext(f)[1].lower()
+                if ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
+                    skipped[f"dataset ({ext})"] += 1
+                    continue
+                p = os.path.join(dp, f)
+                rule = next((s for s in CFG.skip if any(fnmatch.fnmatch(p, g) for g in s["globs"])), None)
+                if rule and not (rule["keep"] and rule["keep"].match(f)):
+                    skipped[rule["why"]] += 1
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    skipped["unreadable"] += 1
+                    continue
+                if st.st_size > CFG.data["max_bytes"]:
+                    skipped["over max_bytes"] += 1
+                    continue
+                yield p, st
+
+
+def build(c, full=False, verbose=True):
+    """Bring the index up to date: new and changed documents are (re)read, removed ones dropped."""
+    if not CFG.roots:
+        raise SystemExit(f"sieve: no roots configured. Run `sieve init FOLDER ...` (config: {CFG.path}).")
+    t, skipped, seen, changed = time.time(), collections.Counter(), set(), 0
+    have = {p: (i, m, s) for i, p, m, s in c.execute("select id,path,mtime,size from docs")}
+    for p, st in candidates(skipped):
+        seen.add(p)
+        old = have.get(p)
+        if old and not full and (old[1], old[2]) == (st.st_mtime, st.st_size):
+            continue
+        try:
+            text = Path(p).read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            skipped["unreadable"] += 1
+            print(f"warning: {p}: {e}", file=sys.stderr)
+            continue
+        drop(c, old[0] if old else None)
+        doc = c.execute("insert into docs(path,mtime,size,sha) values(?,?,?,?)",
+                        (p, st.st_mtime, st.st_size, hashlib.sha1(text.encode()).hexdigest())).lastrowid
+        for crumb, title, line, body in doc_sections(p, text):
+            sid = c.execute("insert into secs(doc,crumb,title,line) values(?,?,?,?)",
+                            (doc, crumb, title, line)).lastrowid
+            c.execute("insert into fts(rowid,path,crumb,title,body) values(?,?,?,?,?)",
+                      (sid, re.sub(r"[/_.\-]", " ", p.replace(HOME, "")), crumb, title, body))
+        add_links(c, doc, p, text)
+        changed += 1
+    gone = [v[0] for p, v in have.items() if p not in seen]
+    for d in gone:
+        drop(c, d)
+    backfill = sync_links(c)
+    c.commit()
+    if verbose or changed or gone or backfill:
+        n = c.execute("select count(*) from docs").fetchone()[0]
+        print(f"[index] {n} docs · {changed} updated · {len(gone)} removed"
+              f"{f' · links read for {backfill} older docs' if backfill else ''} · {time.time() - t:.1f}s",
+              file=sys.stderr)
+    if verbose and skipped:
+        print("[index] skipped:", dict(skipped), file=sys.stderr)
+
+
+def refresh(c, writable):
+    """Quiet incremental build before a query; warns instead of failing when the index is read-only."""
+    if not writable:
+        print("warning: index is read-only here; results may be stale (run `sieve build` outside the sandbox)",
+              file=sys.stderr)
+    else:
+        try:
+            build(c, verbose=False)
+        except sqlite3.OperationalError as e:
+            print(f"warning: index not refreshed ({e}); results may be stale", file=sys.stderr)
+    load_docs(c)
+
+
+def sync_links(c):
+    """Read links for documents indexed before link tracking existed; drop rows of removed documents."""
+    c.execute("delete from links where doc not in (select id from docs)")
+    c.execute("delete from linkdone where doc not in (select id from docs)")
+    todo = c.execute("select id, path from docs where id not in (select doc from linkdone)").fetchall()
+    for doc, path in todo:
+        try:
+            add_links(c, doc, path, Path(path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    return len(todo)
+
+
+def drop(c, doc):
+    if doc is None:
+        return
+    c.execute("delete from links where doc=?", (doc,))
+    c.execute("delete from linkdone where doc=?", (doc,))
+    c.execute("delete from fts where rowid in (select id from secs where doc=?)", (doc,))
+    c.execute("delete from secs where doc=?", (doc,))
+    c.execute("delete from docs where id=?", (doc,))
+
+
+# ---------- lineage: what a document cites, what cites it, how far it is from data ----------
+
+_LINK_RES = [re.compile(r"\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)"),       # [text](path)
+             re.compile(r"`([^`\n]{2,300})`"),                                       # `path`
+             # bare paths and bare names: a match may not begin inside a longer path (after a letter,
+             # digit, - . @ + ~ or /), or `a-b/c.md` would also yield the fragment `b/c.md`
+             re.compile(r"(?<![\w@+.\-/~`(\[])((?:~|\.{1,2})?/?[\w@+.\-]+(?:/[\w@+.\-]+)+/?)"),  # a/b/c
+             re.compile(r"(?<![\w@+.\-/~`(\[])([\w@+\-][\w@+.\-]*\.[A-Za-z][A-Za-z0-9]{0,6})\b")]  # name.ext
+
+
+_DOCS = set()
+
+
+def load_docs(c):
+    """Remember which files are indexed: an indexed file is a document whatever its extension, so an
+    HTML report counts as a document while an HTML page in a bulk folder counts as data."""
+    _DOCS.clear()
+    _DOCS.update(p for (p,) in c.execute("select path from docs"))
+
+
+def kind_of(path):
+    if path in _DOCS:
+        return "doc"
+    if os.path.isdir(path):
+        return "dir"
+    return CFG.ext_kind.get(os.path.splitext(path)[1].lower(), "other")
+
+
+def root_of(path):
+    return next((r for r in CFG.roots if path.startswith(r.rstrip("/") + "/")), None)
+
+
+def resolve(raw, doc_path):
+    """The existing file or folder a reference in `doc_path` points at, or None. Tries the path as
+    written, then relative to the document's folder and each folder above it up to its own root; a path
+    with a slash may also sit one level above that root (a sibling project). Never jumps into another
+    root by name alone, and never leaves the home folder (/dev/null, /usr/bin are shell talk)."""
+    # quotes off both ends, trailing punctuation off the end only: a leading "." belongs to ./ and ../
+    r = raw.strip().strip("'\"").rstrip(".,;:)").split("#")[0]
+    r = re.sub(r":\d+(?:[-:]\d+)*$", "", r)          # file.py:42 / file.md:10-20
+    if not r or "://" in r or r.startswith(("mailto:", "#")) or len(r) > 400 or " " in r.strip():
+        return None
+    r = os.path.expanduser(r)
+    if os.path.isabs(r):
+        tries = [r]
+    else:
+        r = r[2:] if r.startswith("./") else r
+        d, root, tries = os.path.dirname(doc_path), root_of(doc_path), []
+        while True:
+            tries.append(os.path.join(d, r))
+            if not root or d == root or len(d) <= len(root) or d == os.path.dirname(d):
+                break
+            d = os.path.dirname(d)
+        if root and "/" in r.rstrip("/"):
+            tries.append(os.path.join(os.path.dirname(root), r))
+    for t in tries:
+        t = os.path.normpath(t)
+        if t != doc_path and t.startswith(HOME + "/") and os.path.exists(t):
+            return t
+    return None
+
+
+def add_links(c, doc, path, text):
+    """Record every reference in the document that resolves to a real file or folder."""
+    rows, seen = {}, {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if "/" not in line and "." not in line:
+            continue
+        for rx in _LINK_RES:
+            for m in rx.finditer(line):
+                raw = m.group(1)
+                if raw not in seen:
+                    seen[raw] = resolve(raw, path)
+                if seen[raw]:
+                    rows[(n, seen[raw])] = (doc, n, raw, seen[raw], line.strip()[:300])
+    c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", rows.values())
+    c.execute("insert or replace into linkdone(doc) values(?)", (doc,))
+
+
+def _scan(d):
+    try:
+        return list(os.scandir(d))
+    except OSError:
+        return []
+
+
+def beside(path, cap=2000):
+    """Counts and names of files by kind in the document's own folder and its immediate subfolders."""
+    cnt, names = collections.Counter(), collections.defaultdict(list)
+    entries = _scan(os.path.dirname(path))
+    subs = [e.path for e in entries if e.is_dir() and e.name not in CFG.data["skip_dir_names"]
+            and not e.name.startswith(".")]
+    seen = 0
+    for e in entries + [x for s in subs[:50] for x in _scan(s)]:
+        if seen >= cap:
+            break
+        if e.is_file() and e.path != path:
+            k = kind_of(e.path)
+            cnt[k] += 1
+            names[k].append(e.path)
+            seen += 1
+    return cnt, names
+
+
+def _targets(c, path):
+    return [t for (t,) in c.execute("select distinct l.target from links l join docs d on d.id=l.doc "
+                                    "where d.path=?", (path,))]
+
+
+def _hops(c, path, depth):
+    """Fewest citation steps from `path` to a document that cites data or sits beside it, or to a
+    cited folder that holds data."""
+    frontier, seen = [(path, [path])], {path}
+    for h in range(1, depth + 1):
+        nxt = []
+        for p, chain in frontier:
+            for t in _targets(c, p):
+                if t in seen:
+                    continue
+                seen.add(t)
+                k = kind_of(t)
+                if k == "dir":
+                    if any(e.is_file() and kind_of(e.path) == "data" for e in _scan(t)):
+                        return h, chain + [t]
+                    continue
+                if k != "doc":
+                    continue
+                if any(kind_of(x) == "data" for x in _targets(c, t)) or beside(t)[0]["data"]:
+                    return h, chain + [t]
+                nxt.append((t, chain + [t]))
+        frontier = nxt
+    return None, []
+
+
+def lineage(c, path, depth=3):
+    """Where a document sits relative to its evidence, from its stored links plus its folder."""
+    doc = c.execute("select id from docs where path=?", (path,)).fetchone()
+    out = c.execute("select line, target from links where doc=? order by line", (doc[0],)).fetchall() \
+        if doc else []
+    cites = collections.defaultdict(set)
+    for _, tgt in out:
+        cites[kind_of(tgt)].add(tgt)
+    cited_by = c.execute("select d.path, l.line, l.ctx from links l join docs d on d.id=l.doc "
+                         "where l.target=? and d.path<>? order by d.mtime desc", (path, path)).fetchall()
+    near, near_names = beside(path)
+    status_here = []
+    try:
+        for n, line in enumerate(Path(path).read_text(errors="replace").splitlines(), 1):
+            if CFG.status_re.search(line):
+                status_here.append((n, line.strip()[:200]))
+    except OSError:
+        pass
+    status_in = [(p, n, ctx) for p, n, ctx in cited_by if CFG.status_re.search(ctx)]
+    grounded = bool(cites["data"] or near["data"])
+    hops, chain = (0, [path]) if grounded else _hops(c, path, depth)
+    n_docs, n_data = len(cites["doc"]), len(cites["data"])
+    # Role from the mix of what a document points at, not from its name: mostly other documents means
+    # it synthesises; data cited or sitting beside it, with few documents, means near-data. Where a
+    # document sits says nothing about whether its claims are right: the sieve's readers judge that.
+    role = "synthesis" if n_docs >= 3 and n_docs > n_data else "near-data" if grounded else "note"
+    return {"path": path, "role": role, "hops_to_data": hops, "chain_to_data": chain,
+            "cites": {k: sorted(v) for k, v in cites.items()},
+            "cited_by": cited_by, "beside": dict(near), "beside_data": near_names["data"][:20],
+            "status_here": status_here, "status_in_citing": status_in}
+
+
+def tag(lin):
+    """One-line lineage label for a search result."""
+    bits = [lin["role"]]
+    if lin["hops_to_data"] == 0:
+        bits.append(f"data: {len(lin['cites'].get('data', []))} cited, {lin['beside'].get('data', 0)} beside")
+    elif lin["hops_to_data"]:
+        bits.append(f"{lin['hops_to_data']} hop{'s' if lin['hops_to_data'] > 1 else ''} to data")
+    else:
+        bits.append("no data within 3 hops")
+    bits.append(f"cited by {len({p for p, _, _ in lin['cited_by']})}")
+    k = len({p for p, _, _ in lin["status_in_citing"]})
+    if k:      # another document links here with "superseded", "retired", ... on the same line
+        bits.append(f"⚑ status word beside a link to it in {k} doc{'s' if k > 1 else ''}")
+    if lin["status_here"]:
+        bits.append(f"{len(lin['status_here'])} status words inside")
+    return " · ".join(bits)
+
+
+# ---------- ranking ----------
+
+def rank(c, query, within="", since=None, all_terms=False):
+    """Ranked documents for one wording: [(path, mtime, n_section_hits, [(crumb, title, line, snippet)])]
+    plus whether the section cap was reached. A document ranks by its best section."""
+    words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', query)]
+    if not words:
+        return [], False
+    q = (" AND " if all_terms else " OR ").join('"%s"' % w.replace('"', "") for w in words)
+    since = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
+        if since else 0
+    rows = c.execute(
+        "select d.path,d.mtime,d.sha,s.crumb,s.title,s.line,snippet(fts,3,'«','»','…',18) "
+        "from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
+        "where fts match ? and d.path like ? and d.mtime>=? "
+        f"order by bm25(fts,{','.join(map(str, BM25_W))}) limit {SECTION_CAP}",
+        (q, f"%{within}%", float(since))).fetchall()
+    docs, shas = collections.OrderedDict(), set()
+    for path, mt, sha, crumb, title, line, snip in rows:
+        if path not in docs:
+            if sha in shas:          # identical copy elsewhere
+                continue
+            shas.add(sha)
+            docs[path] = (mt, [])
+        docs[path][1].append((crumb, title, line, snip))
+    return [(p, mt, len(ss), ss) for p, (mt, ss) in docs.items()], len(rows) == SECTION_CAP
+
+
+def rank_many(c, queries, within="", since=None, all_terms=False):
+    """Several wordings of one question, fused by reciprocal rank: score = sum of 1 / (60 + rank).
+    A document several wordings agree on beats one that a single wording ranks high.
+    Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag."""
+    score, best, hit_by, capped = collections.Counter(), {}, collections.defaultdict(list), False
+    for qi, q in enumerate(queries):
+        ranked, cap = rank(c, q, within, since, all_terms)
+        capped |= cap
+        for r, (path, mt, n, ss) in enumerate(ranked, 1):
+            score[path] += 1 / (RRF_K + r)
+            hit_by[path].append((qi, r))
+            if path not in best or r < best[path][0]:
+                best[path] = (r, mt, n, ss)
+    return [(p, best[p][1], best[p][2], best[p][3], score[p], hit_by[p]) for p, _ in score.most_common()], capped
+
+
+def short(path):
+    """Path relative to the root that holds it, prefixed with that root's folder name."""
+    r = root_of(path + "/")
+    return (os.path.basename(r.rstrip("/")) + path[len(r.rstrip("/")):]) if r else path.replace(HOME, "~")
+
+
+def group(path):
+    """The area a document belongs to, for the 'next best, by area' summary: root plus two folders."""
+    parts = short(path).split("/")
+    return "/".join(parts[:3] if len(parts) > 3 else parts[:-1]) or parts[0]
+
+
+# ---------- threads ----------
+
+_SUBDIRS = {}
+
+
+def _is_container(d):
+    """A root (or above), or a folder that holds many sibling folders (a shelf of experiments, specs, ...)."""
+    if d.rstrip("/") in {r.rstrip("/") for r in CFG.roots} or d == os.path.dirname(d) or not root_of(d + "/"):
+        return True
+    if d not in _SUBDIRS:
+        _SUBDIRS[d] = sum(1 for e in _scan(d) if e.is_dir() and not e.name.startswith("."))
+    return _SUBDIRS[d] > CFG.data["container_subdirs"]
+
+
+def thread_of(path):
+    """The unit of work a document belongs to: the highest folder above it that sits directly inside a
+    container. `shelf/one-experiment/sub/REPORT.md` → `shelf/one-experiment`."""
+    d = os.path.dirname(path)
+    while not _is_container(d) and not _is_container(os.path.dirname(d)):
+        d = os.path.dirname(d)
+    return d
+
+
+def threads(paths):
+    """Group candidates by unit of work. Links are not used: hub documents (indexes, registries) link to
+    everything and would merge every thread into one."""
+    out = collections.defaultdict(list)
+    for p in paths:
+        out[thread_of(p)].append(p)
+    return list(out.values())
+
+
+def cast(c, queries, n=60, within="", since=None):
+    """Stages 1 + 2 of the sieve: candidates for several wordings, each with its lineage, grouped into
+    threads. Returns a JSON-ready dict."""
+    fused, capped = rank_many(c, queries, within, since)
+    fused = fused[:n]
+    paths = [p for p, *_ in fused]
+    lins = {p: lineage(c, p) for p in paths}
+    th = threads(paths)
+    tid = {p: i for i, g in enumerate(th, 1) for p in g}
+    cands = []
+    for r, (p, mt, nh, ss, sc, hits) in enumerate(fused, 1):
+        lin = lins[p]
+        cands.append({
+            "rank": r, "path": p, "modified": str(datetime.date.fromtimestamp(mt)), "score": round(sc, 5),
+            "hit_by": [{"wording": qi, "rank": rk} for qi, rk in hits],
+            "sections": [{"line": ln, "crumb": cr, "title": t, "snippet": " ".join(sn.split())}
+                         for cr, t, ln, sn in ss[:3]],
+            "thread": tid[p], "tag": tag(lin),
+            "lineage": {**lin,
+                        "cited_by": [{"path": q, "line": ln, "text": tx} for q, ln, tx in lin["cited_by"][:25]],
+                        "n_cited_by": len({q for q, _, _ in lin["cited_by"]}),
+                        "status_here": [{"line": ln, "text": tx} for ln, tx in lin["status_here"][:10]],
+                        "status_in_citing": [{"path": q, "line": ln, "text": tx}
+                                             for q, ln, tx in lin["status_in_citing"][:10]]}})
+    groups = []
+    for i, g in enumerate(th, 1):
+        groups.append({"thread": i, "folder": thread_of(g[0]),
+                       "members": [x["rank"] for x in cands if x["thread"] == i],
+                       "roles": dict(collections.Counter(lins[p]["role"] for p in g))})
+    groups.sort(key=lambda g: min(g["members"]))
+    return {"wordings": list(queries), "created": datetime.datetime.now().isoformat(timespec="seconds"),
+            "section_cap_reached": capped, "candidates": cands, "threads": groups}

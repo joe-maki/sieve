@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sieve-docs"
+version = "0.1.0"
+description = "Find, rank and trace the working documents your LLM projects pile up: local search with lineage, plus a Claude Code skill that sieves them for grounded findings."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+sieve = "sieve.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sieve = ["skill/*.md", "skill/references/*.md"]

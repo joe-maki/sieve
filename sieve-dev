@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run sieve from this checkout without installing it.
+PYTHONPATH="$(dirname "$0")/src" exec python3 -m sieve "$@"

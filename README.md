@@ -1,0 +1,175 @@
+# sieve
+
+**Find, rank and trace the working documents your LLM projects pile up, and check what the summaries say
+against the records underneath.**
+
+Working with LLM agents leaves thousands of files behind: specs, plans, handoffs, reports, run logs, HTML
+explainers, JSON results, memory notes. Two things go wrong at that scale:
+
+- **You can't find things.** grep returns hundreds of files in path order, and an agent searching for you reads
+  whichever few it happens to open. A note that uses different words from yours never turns up at all.
+- **Summaries drift from the record.** Findings get summarised, the summaries get summarised, and the detail
+  that mattered stays behind in a run log nobody reopens. Agents read the summary because it ranks first.
+
+sieve is two things:
+
+1. **A local search index** (`sieve` command) over your documents: markdown, HTML, YAML, TOML, JSON and text.
+   It ranks sections by relevance, fuses several wordings of one question, and tags every result with its
+   **lineage**: is it next to data, or a summary of other documents? How many citation steps to the data?
+   Who cites it? Does another document call it superseded?
+2. **A Claude Code skill** that uses the index two ways: quick lookups, and the full **sieve**, which casts a
+   wide net, reads each line of work from the bottom up (records before summaries), flags findings no summary
+   carries, spot-checks the important claims against data and outputs that already exist, and writes a short,
+   cited report.
+
+It runs entirely on your machine: no model, no API key, no network (an audit hook blocks sockets), no
+dependencies beyond Python's standard library.
+
+## Install
+
+Needs Python 3.9+ whose `sqlite3` includes FTS5 (python.org, Homebrew, uv and the macOS system Python do).
+
+```sh
+pipx install git+https://github.com/joe-maki/sieve      # or: uv tool install git+https://github.com/joe-maki/sieve
+sieve init ~/projects ~/notes                            # the folders to index; builds the index (a minute or so)
+sieve install-skill                                      # adds the Claude Code skill to ~/.claude/skills/sieve
+sieve doctor                                             # checks Python, FTS5, config, index and skill
+```
+
+From a clone instead: `pip install .`, or run `./sieve-dev` without installing.
+
+Then ask Claude Code things like *"what do we know about the flaky tests?"*, *"did we already try caching the
+embeddings?"*, or *"sieve: is the summary in PLAN.md grounded?"*. The skill tells Claude when and how to use the
+index; you can also run the commands yourself.
+
+## Commands
+
+```
+sieve find "wording" ["another wording" ...]   ranked documents, best sections, lineage tag per document
+     -n 30  --in PATH_PART  --since 2026-01-01  --all-terms
+sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
+                          citation path to data, status words
+sieve show FILE LINE      the section holding that line      sieve tree FILE   section outline
+sieve cast "w1" "w2" ... --out run.json [-n 60]   candidates + lineage + threads as JSON (sieve stages 1-2)
+sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
+```
+
+Example result:
+
+```
+~/projects/shop-app/runs/2026-03-02-load-test/REPORT.md  (2026-03-04, 6 section hits, wordings 1,3)
+   [near-data · data: 2 cited, 14 beside · cited by 3 · ⚑ status word beside a link to it in 1 doc]
+   :41  Load test > Results
+      …p95 «latency» rose to 840 ms at 200 «concurrent» users; the «timeout» errors came from the pool…
+```
+
+## How it works
+
+- **Sections.** Each document is split into sections (markdown and HTML headings; top-level keys in YAML,
+  TOML and JSON, with JSON flattened to `a.b.c: value` lines so names and numbers are searchable; long text in
+  80-line blocks). SQLite FTS5 ranks sections with BM25 and English stemming; a document ranks by its best section.
+- **Several wordings.** Matching is by word, so meaning comes from asking several ways. Results for each
+  wording are fused by reciprocal rank (score = sum of 1/(60 + rank)), so documents several wordings agree on
+  rise. The skill has Claude write the wordings in the vocabulary documents tend to use.
+- **Lineage.** References in a document (markdown links, backticked paths, bare paths and file names) count
+  only when they resolve to a file that exists: relative to the document's folder and each folder above it up to
+  its root. A bare name never jumps to another root, and nothing outside your home folder counts. From those
+  links and the files beside each document, sieve works out a role (`near-data`, `synthesis`, `note`), the
+  fewest citation steps to data, who cites it, and status words (superseded, deprecated, retired, ...) on the
+  lines of other documents that link to it. Roles describe position, never correctness.
+- **Datasets aren't documents.** A folder with more than 50 files of one non-markdown type, or with 16+
+  subfolders of which 80% hold that type (one folder per item, the usual shape of batch output), is treated as a
+  dataset: its files aren't searched, but lineage counts them as data. Indexed files count as documents in
+  lineage whatever their extension, so an HTML report is a document and an HTML page in a scraped corpus is data.
+- **Threads.** `cast` groups candidates by unit of work: the highest folder that sits directly inside a
+  "container" (a root, or a folder with 15+ subfolders). Links aren't used to group, because index and registry
+  documents link to everything.
+
+## The full sieve (Claude Code skill)
+
+| Stage | Who | Output |
+|---|---|---|
+| 1-2. Cast and map | `sieve cast` | candidates with lineage, grouped into threads, in a JSON file |
+| 3. Read from the bottom up | one subagent per thread | finding cards with `path:line`, status, numbers, evidence, and `dropped` when no summary carries the finding |
+| 4. Spot-check | subagents | the claims the answer rests on, plus 3 random ones, traced to existing data and outputs |
+| 5. Report | a subagent | `REPORT.md`: answer, related findings by value, conflicts, how much was checked, gaps |
+
+Every claim carries a label: `verified-in-data`, `matches-record`, `source-only`, `contradicted`,
+`needs-computation` or `unchecked`. Spot-checks only retrieve: they read and grep existing files and never run
+code or compute new numbers. Each run's files go to `~/.local/share/sieve/reports/<date>-<slug>/`; reports carry
+`derived: true` so they're never mistaken for sources. Only the stage replies and the report reach the main
+conversation, so a sieve over hundreds of documents stays small in context.
+
+## Configuration
+
+`~/.config/sieve/config.json` (or `$SIEVE_CONFIG`). Only `roots` is required:
+
+```json
+{
+  "roots": ["/Users/me/projects", "/Users/me/notes"],
+  "doc_exts": [".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org", ".yaml", ".yml", ".toml", ".json"],
+  "skip_dir_names": ["node_modules", ".git", ".venv", "dist", "build"],
+  "skip": [{"why": "model outputs", "globs": ["/Users/me/projects/*/runs/*"],
+            "keep_names_re": "^(README|REPORT|SUMMARY)[^/]*\\.md$"}],
+  "bulk_threshold": 50,
+  "max_bytes": 2000000,
+  "container_subdirs": 15,
+  "index": "~/.cache/sieve/index.sqlite",
+  "reports_dir": "~/.local/share/sieve/reports"
+}
+```
+
+`skip` entries leave out matching paths, except file names matching `keep_names_re` (handy for keeping the
+README of an output folder). Optional: `kinds` (extension lists for `doc` / `data` / `code`) and `status_regex`.
+
+## Privacy
+
+Nothing leaves your machine. The index (`~/.cache/sieve/index.sqlite`) holds a copy of the text of every
+indexed document, so treat it like the originals; `sieve build --full` rebuilds it. Use `skip` for folders that
+must never be read (keys, private notes). The skill asks Claude to work through subagents on your machine; what
+Claude Code sends to its model is governed by your Claude Code settings, as for any file it reads.
+
+## How well does it work?
+
+Measured on one private collection (about 6,700 markdown documents across 12 project folders), with 48 target
+sections chosen by an agent that browsed without searching. 16 queries share words with their target, 16 share at
+most one, 16 share none. Five rewordings per query were written by a second agent that saw only the query text.
+
+| Target in the top 15 | shares words | ≤1 shared | none | MRR |
+|---|---|---|---|---|
+| the query alone | 14 / 16 | 2 / 16 | 1 / 16 | 0.30 |
+| query + 5 rewordings, fused | 15 / 16 | 11 / 16 | 9 / 16 | 0.43 |
+
+Per query, fused search moved 32 targets up and 6 down (sign test p < 0.0001); 18 entered the top 15 and none
+left. The cost: when the query already uses the document's words, the target slips a few places at the top. Word
+statistics without a model (pseudo-relevance feedback, co-occurrence expansion) were tried and dropped: no gain.
+
+Those numbers index markdown only. With the default formats (8,600 more HTML, JSON, YAML, TOML and text files
+in the same folders after dataset folders are left out), fused search puts 33 of the 48 markdown targets in the
+top 15 instead of 35 (MRR 0.39 instead of 0.43): the extra files compete with the targets. The check has no
+non-markdown targets, so it shows the cost of the extra formats, not their benefit. If you only want markdown, set
+`"doc_exts": [".md", ".markdown"]`.
+
+Links, judged by an agent that read each line in context: 57 of 60 randomly sampled resolved links pointed at the
+right file; the three misses led to the "inside your home folder" rule. 61% of `.md` references resolve; most of
+the rest are bare names shared by several files (left unresolved on purpose), templates, or files that no longer
+exist.
+
+These are one collection's numbers, not a benchmark. `eval/run_eval.py` runs the same check on your own query set.
+
+## Limits
+
+- Keyword search: if none of your wordings uses the document's words, it won't be found. Write several.
+- Code, files over 2 MB, dataset folders, Office and PDF files aren't searched; grep them.
+- Lineage relies on documents naming their files. Lineage roles say where a document sits, not whether it's right.
+- Status flags (⚑) come from words like "superseded" near a link and are often about something else on the line.
+
+## Development
+
+```sh
+python3 -m unittest discover tests      # builds a small made-up collection in a temp folder
+./sieve-dev find "..."                  # run from the checkout
+python3 eval/run_eval.py QUERIES.json [REWORDINGS.json] -v
+```
+
+MIT licence.
