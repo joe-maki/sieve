@@ -156,12 +156,9 @@ class Collection(unittest.TestCase):
             cli.show_section(secs, "#2")
         self.assertIn("beta", out.getvalue())
 
-    def test_threads(self):
+    def test_thread_of(self):
         self.assertEqual(core.thread_of(os.path.join(self.root, "exp-a/sub/deep.md")),
                          os.path.join(self.root, "exp-a"))
-        out = core.cast(self.c, ["throughput", "speed"], n=10)
-        self.assertTrue(out["threads"])
-        self.assertIn("lineage", out["candidates"][0])
 
 
 if __name__ == "__main__":

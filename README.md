@@ -17,10 +17,9 @@ sieve is two things:
    It ranks sections by relevance, fuses several wordings of one question, and tags every result with its
    **lineage**: is it next to data, or a summary of other documents? How many citation steps to the data?
    Who cites it? Does another document call it superseded?
-2. **A Claude Code skill** that uses the index two ways: quick lookups, and the full **sieve**, which casts a
-   wide net, reads each line of work from the bottom up (records before summaries), flags findings no summary
-   carries, spot-checks the important claims against data and outputs that already exist, and writes a short,
-   cited report.
+2. **A Claude Code skill** that tells the agent when to use which check: several wordings per question,
+   `lineage` on hub documents, `stale` on documents whose folder has moved on, and `gaps` before answering, so
+   matching sections it never read and summaries that dropped or changed a number turn up in seconds.
 
 It runs entirely on your machine: no model, no API key, no network (an audit hook blocks sockets), no
 dependencies beyond Python's standard library.
@@ -31,12 +30,28 @@ Needs Python 3.9+ whose `sqlite3` includes FTS5 (python.org, Homebrew, uv and th
 
 ```sh
 pipx install git+https://github.com/joe-maki/sieve      # or: uv tool install git+https://github.com/joe-maki/sieve
+command -v sieve                                         # should print a path; if not, see "If sieve won't run"
 sieve init ~/projects ~/notes                            # the folders to index; builds the index (a minute or so)
 sieve install-skill                                      # adds the Claude Code skill to ~/.claude/skills/sieve
 sieve doctor                                             # checks Python, FTS5, config, index and skill
 ```
 
-From a clone instead: `pip install .`.
+From a clone instead: `pipx install --editable .` (or `uv tool install --editable .`). Edits to the checkout take
+effect without reinstalling. Prefer this to `pip install .`, which can put `sieve` in a folder that isn't on your
+PATH (the macOS system Python does).
+
+### If sieve won't run
+
+The Claude Code skill runs plain `sieve`, so it has to work in a fresh shell, not just in the terminal you
+installed from. What the error means:
+
+| You see | Cause | Fix |
+|---|---|---|
+| `command not found: sieve` | pipx/uv put `sieve` in a folder that isn't on your PATH (usually `~/.local/bin`) | `pipx ensurepath` (or `uv tool update-shell`), then open a new terminal |
+| `permission denied: sieve`, while `command -v sieve` prints nothing | A **folder** named `sieve` (often a clone of this repo) is inside a folder on your PATH, and no installed `sieve` program was found | Install it as above. Once a real `sieve` is on PATH, the folder no longer matters |
+| Works in your terminal, fails in Claude Code | The PATH change is in a file Claude Code's shell doesn't read | Put it in your shell's startup file (`~/.zshrc` for zsh, `~/.bashrc` for bash), then restart Claude Code |
+
+Once `command -v sieve` prints a path, run `sieve doctor` to check the rest (Python, FTS5, config, index, skill).
 
 Then ask Claude Code things like *"what do we know about the flaky tests?"*, *"did we already try caching the
 embeddings?"*, or *"sieve: is the summary in PLAN.md grounded?"*. The skill tells Claude when and how to use the
@@ -57,7 +72,6 @@ sieve gaps "w1" "w2" ... --transcript auto   matching sections the agent never r
                           calls returned), documents it opened but mostly skipped, and sections whose numbers
                           no summary carries (or carries different numbers: possibly stale)
 sieve show FILE LINE|#N   the section holding that line, or section N      sieve tree FILE   outline
-sieve cast "w1" "w2" ... --out run.json [-n 60]   candidates + lineage + threads as JSON (sieve stages 1-2)
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
 sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
 ```
@@ -92,25 +106,9 @@ Example result:
   subfolders of which 80% hold that type (one folder per item, the usual shape of batch output), is treated as a
   dataset: its files aren't searched, but lineage counts them as data. An indexed markdown or HTML file is a
   document in lineage; indexed JSON, YAML, TOML and text are searched but stay data.
-- **Threads.** `cast` groups candidates by unit of work: the highest folder that sits directly inside a
-  "container" (a root, or a folder with 15+ subfolders). Links aren't used to group, because index and registry
-  documents link to everything.
-
-## The full sieve (Claude Code skill)
-
-| Stage | Who | Output |
-|---|---|---|
-| 1-2. Cast and map | `sieve cast` | candidates with lineage, grouped into threads, in a JSON file |
-| 3. Read from the bottom up | one subagent per thread | finding cards with `path:line`, status, numbers, evidence, and `dropped` when no summary carries the finding |
-| 4. Spot-check | subagents | the claims the answer rests on, plus 3 random ones, traced to existing data and outputs |
-| 5. Report | a subagent | `REPORT.md`: answer, related findings by value, conflicts, how much was checked, gaps |
-
-Every claim carries a label: `verified-in-data`, `matches-record`, `source-only`, `contradicted`,
-`needs-computation` or `unchecked`. Spot-checks only retrieve: they read and grep existing files and never run
-code or compute new numbers. `sieve run-dir SLUG` makes each run's folder: `~/.local/share/sieve/reports/<date>-<slug>/`,
-or `./.sieve/runs/` in the current project when a sandboxed session can't write there. Reports carry
-`derived: true` so they're never mistaken for sources. Only the stage replies and the report reach the main
-conversation, so a sieve over hundreds of documents stays small in context.
+- **Units of work.** "folder last active" in `find` and `stale` is dated per unit of work: the highest folder
+  that sits directly inside a "container" (a root, or a folder with 15+ subfolders), such as one experiment or
+  one spec folder.
 
 ## Configuration
 
@@ -127,7 +125,6 @@ conversation, so a sieve over hundreds of documents stays small in context.
   "max_bytes": 2000000,
   "container_subdirs": 15,
   "index": "~/.cache/sieve/index.sqlite",
-  "reports_dir": "~/.local/share/sieve/reports",
   "summary_globs": ["/Users/me/notes/*.md"]
 }
 ```
@@ -195,5 +192,9 @@ These are one collection's numbers, not a benchmark.
 python3 -m unittest discover tests      # builds a small made-up collection in a temp folder
 PYTHONPATH=src python3 -m sieve find "..."   # run from the checkout
 ```
+
+For a `sieve` command that runs your checkout, use `pipx install --editable .` (see Install) rather than a
+hand-made wrapper script. A wrapper only works if its folder is on PATH, and a clone named `sieve` in a PATH
+folder then gives `permission denied` instead of a clear error.
 
 MIT licence.

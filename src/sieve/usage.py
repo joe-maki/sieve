@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import core
 
-FOLLOW_UPS = ("gaps", "stale", "lineage", "show", "cast")
+FOLLOW_UPS = ("gaps", "stale", "lineage", "show")
 
 
 def log_path():

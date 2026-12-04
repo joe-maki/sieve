@@ -1,6 +1,6 @@
 ---
 name: sieve
-description: Search, rank and trace the user's own working documents (notes, specs, reports, handoffs, logs of decisions; markdown, HTML, YAML, TOML, JSON, text) with the local `sieve` command, and run the sieve pipeline that reads findings from the bottom up and spot-checks summaries against the records under them. Load it BEFORE the first search or file read whenever the user asks what is known, recorded or decided about something; where things stand on a project ("where are we on X", "pick up where we left off"); for an inventory or "lay of the land"; whether something was already done or exists; or whether a summary or status doc is still true.
+description: Search, rank and trace the user's own working documents (notes, specs, reports, handoffs, logs of decisions; markdown, HTML, YAML, TOML, JSON, text) with the local `sieve` command, and check summaries against the records under them and the newer documents beside them. Load it BEFORE the first search or file read whenever the user asks what is known, recorded or decided about something; where things stand on a project ("where are we on X", "pick up where we left off"); for an inventory or "lay of the land"; whether something was already done or exists; or whether a summary or status doc is still true.
 ---
 
 # sieve
@@ -13,7 +13,7 @@ another document calls it superseded. No model, no network. Run `sieve doctor` i
 It works **alongside** your own grep and reading, not instead of them. What it adds is rigor agents tend to skip
 (did I read what matched? is this doc still true on disk? is there something newer?), each check taking a few
 seconds. Use the checks when the situation below calls for them, not on every question: every pointer you follow
-costs reading time. The expensive part, the full sieve, is opt-in.
+costs reading time.
 
 ## Before the first search
 
@@ -32,7 +32,7 @@ well and silently drops the rest. A facet nobody wrote a wording for can't be fo
 | **Lookup**: "where is / did we / what did we decide" | `find`, 3–6 wordings | `path:line`; a miss stated as a miss, with what wasn't searched |
 | **Status**: "where are we on X", "pick up where we left off" | `find` on the topic, then the same wordings with `--recent` | the date of the last activity **on the topic's own folder** and what it was (see below); "nothing since <date>" when nothing is newer |
 | **Before starting work**: "has this been done", planning | `find` with words for the work and for its result | the prior work found, or a stated miss |
-| **Survey**: "what do we know", "lay of the land", inventory | `find` once per facet (or one call with a wording per facet), `lineage` on hubs, then read | which threads were read and which weren't; offer the full sieve (below), don't start it |
+| **Survey**: "what do we know", "lay of the land", inventory | `find` once per facet (or one call with a wording per facet), `lineage` on hubs, then read | which threads were read and which weren't |
 | **Audit**: "is X still true", "is this doc current" | `sieve stale` and `sieve lineage` on the document(s) | each claim set against what the disk and newer documents show |
 
 **Dating a topic.** The newest document that *mentions* a topic is not the last activity *on* it: a plan can be
@@ -86,8 +86,8 @@ document you will rely on; skip the rest. The table says why.
   the question, never tokens, keys or passwords, and never copy a transcript elsewhere.
 - **⚑ status flags are pointers, not verdicts.** "superseded" beside a link often is about something else on
   that line. Read the line.
-- **Delegating a sweep:** give each subagent a `cast` file and its thread numbers, or tell it to load this skill.
-  Don't hand it a typed list of starting points.
+- **Delegating a sweep:** tell each subagent to load this skill, and give it the question's facets and your
+  wordings. Don't hand it a typed list of starting points.
 
 ## Writing wordings (the biggest lever)
 
@@ -122,52 +122,16 @@ Each result carries a tag such as `near-data · data: 2 cited, 51 beside · cite
 The "next best, by area" list at the end shows other places the topic lives: re-query those with `--in`.
 Check dates: old and new findings rank side by side.
 
-## Full sieve (opt-in)
+## Check labels
 
-**Run it only when the user asks for it**, or when they agree after you offer it with its cost: it starts 6–10
-subagents, takes several minutes or more, and costs many times a `find`-based answer. Wide hits are not a reason on
-their own: in a collection built around one theme, nearly every survey spreads over many threads. For surveys, the
-default is `find` per facet, `lineage` on hubs, reading, and `gaps` before answering; then offer the full sieve
-("I can run the full sieve for a ranked, spot-checked report; it takes several minutes and many subagents").
+Say how far each claim you pass on was checked:
 
-It keeps the main conversation small: stages 1–2 write files, stages 3–5 run in subagents, and you read only their
-short replies and the final report. Subagents must finish within your turn: don't start them in the background and
-end the turn waiting for them. If you cannot start subagents, run stages 3–5 yourself with a smaller `-n`.
-
-**Set up.** `sieve run-dir "short slug"` creates the folder for this run and prints its path (call it RUN).
-It uses the reports folder, or `./.sieve/runs/` in the current folder when the reports folder can't be written
-(sandboxed sessions). Everything for this run goes in RUN; tell the user where it is.
-
-**Stages 1–2: cast and map.** Write 5–8 wordings that together cover the question's facets, then:
-```
-sieve cast "w1" "w2" ... --out RUN/cast.json -n 60
-```
-Read only the printed thread summary, not the JSON. Each thread is one unit of work (an experiment folder, a
-spec folder). Merge threads with one or two documents into a few "misc" groups. Assign at most 6 groups.
-
-**Stage 3: read from the bottom up.** Start one subagent per group, in parallel. Give each: the user's question,
-the path to `cast.json`, its thread numbers, the output path `RUN/cards-<n>.json`, and the full text of
-[references/reader.md](references/reader.md). Each reply is a few lines; the cards stay on disk, with a record of what each reader read, skimmed and
-didn't open.
-
-**Stage 4: spot-check.** From the readers' replies, pick the claims the answer will rest on (usually 4–10) plus
-**3 picked at random** from the rest of the cards (the random ones estimate how far to trust the unchecked
-remainder). Start one or two subagents with the card ids, the cards paths, output `RUN/checks-<n>.json`, and
-the full text of [references/checker.md](references/checker.md).
-
-**Stage 5: report.** Start one subagent with the question, RUN, and the full text of
-[references/report.md](references/report.md); it reads the cards and checks and writes `RUN/REPORT.md`. Read
-the report yourself; if a claim in it lacks a citation or label, send it back. Check that the report has a "Not in any summary" section and that its coverage comes from the readers'
-records. Then give the user a short answer in chat (the top findings with labels, anything dropped from
-summaries, anything contradicted) and the report's path. Don't paste the whole report.
-
-**Check labels** (used by readers, checkers and the report):
 - `verified-in-data`: the value was found as stated in a data or output file (path and key/line given).
 - `matches-record`: another document closer to the data states the same thing.
 - `source-only`: only the document itself says it; nothing underneath was found.
 - `contradicted`: a record says something different (both quoted).
-- `needs-computation`: the value could only be confirmed by computing from raw data, which the sieve doesn't do.
-- `unchecked`: not looked at in stage 4.
+- `needs-computation`: the value could only be confirmed by computing from raw data, which this skill doesn't do.
+- `unchecked`: passed on as the document states it, not checked.
 
 ## Before you answer
 

@@ -16,7 +16,6 @@ HOME = str(Path.home())
 CONFIG_PATH = Path(os.environ.get("SIEVE_CONFIG") or
                    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sieve" / "config.json")
 DEFAULT_INDEX = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "sieve" / "index.sqlite"
-DEFAULT_REPORTS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "sieve" / "reports"
 
 DEFAULTS = {
     "roots": [],
@@ -32,7 +31,6 @@ DEFAULTS = {
     "max_bytes": 2_000_000,
     "container_subdirs": 15,
     "index": str(DEFAULT_INDEX),
-    "reports_dir": str(DEFAULT_REPORTS),
 }
 BM25_W = (2.0, 1.5, 4.0, 1.0)                        # path, breadcrumb, title, body
 RRF_K = 60                                           # the usual reciprocal-rank-fusion constant
@@ -55,7 +53,6 @@ class Config:
         d = self.data
         self.roots = [os.path.normpath(os.path.expanduser(r)) for r in d["roots"]]
         self.index = Path(os.path.expanduser(os.environ.get("SIEVE_INDEX") or d["index"]))
-        self.reports_dir = Path(os.path.expanduser(d["reports_dir"]))
         kinds = {**KINDS, **d.get("kinds", {})}
         self.ext_kind = {e: k for k, es in kinds.items() for e in es}
         self.status_re = re.compile(d.get("status_regex", STATUS_DEFAULT), re.I)
@@ -550,46 +547,3 @@ def thread_of(path):
     while not _is_container(d) and not _is_container(os.path.dirname(d)):
         d = os.path.dirname(d)
     return d
-
-
-def threads(paths):
-    """Group candidates by unit of work. Links are not used: hub documents (indexes, registries) link to
-    everything and would merge every thread into one."""
-    out = collections.defaultdict(list)
-    for p in paths:
-        out[thread_of(p)].append(p)
-    return list(out.values())
-
-
-def cast(c, queries, n=60, within="", since=None):
-    """Stages 1 + 2 of the sieve: candidates for several wordings, each with its lineage, grouped into
-    threads. Returns a JSON-ready dict."""
-    fused, capped = rank_many(c, queries, within, since)
-    fused = fused[:n]
-    paths = [p for p, *_ in fused]
-    lins = {p: lineage(c, p) for p in paths}
-    th = threads(paths)
-    tid = {p: i for i, g in enumerate(th, 1) for p in g}
-    cands = []
-    for r, (p, mt, nh, ss, sc, hits) in enumerate(fused, 1):
-        lin = lins[p]
-        cands.append({
-            "rank": r, "path": p, "modified": str(datetime.date.fromtimestamp(mt)), "score": round(sc, 5),
-            "hit_by": [{"wording": qi, "rank": rk} for qi, rk in hits],
-            "sections": [{"section": k, "line": ln, "crumb": cr, "title": t, "snippet": " ".join(sn.split())}
-                         for cr, t, ln, sn, k in ss[:3]],
-            "thread": tid[p], "tag": tag(lin),
-            "lineage": {**lin,
-                        "cited_by": [{"path": q, "line": ln, "text": tx} for q, ln, tx in lin["cited_by"][:25]],
-                        "n_cited_by": len({q for q, _, _ in lin["cited_by"]}),
-                        "status_here": [{"line": ln, "text": tx} for ln, tx in lin["status_here"][:10]],
-                        "status_in_citing": [{"path": q, "line": ln, "text": tx}
-                                             for q, ln, tx in lin["status_in_citing"][:10]]}})
-    groups = []
-    for i, g in enumerate(th, 1):
-        groups.append({"thread": i, "folder": thread_of(g[0]),
-                       "members": [x["rank"] for x in cands if x["thread"] == i],
-                       "roles": dict(collections.Counter(lins[p]["role"] for p in g))})
-    groups.sort(key=lambda g: min(g["members"]))
-    return {"wordings": list(queries), "created": datetime.datetime.now().isoformat(timespec="seconds"),
-            "section_cap_reached": capped, "candidates": cands, "threads": groups}

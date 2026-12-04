@@ -3,14 +3,12 @@
   sieve init FOLDER [FOLDER ...]       write a config that indexes these folders, then build
   sieve add-root FOLDER                index one more folder
   sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms]
-  sieve cast "wording" ... --out FILE.json [-n 60]     candidates + lineage + threads, as JSON
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
-  sieve run-dir SLUG                   create a folder for one sieve run and print its path
   sieve install-skill [--project DIR]  install the Claude Code skill (default: ~/.claude/skills/sieve)
 
 Matching is by word. Give several wordings of one question: results are fused by reciprocal rank, so
@@ -35,7 +33,7 @@ def cmd_init(a):
         raise SystemExit(f"sieve: not a folder: {', '.join(missing)}")
     cfg.data["roots"] = roots
     cfg.save()
-    print(f"wrote {cfg.path}\n  roots: {', '.join(roots)}\n  index: {cfg.index}\n  reports: {cfg.reports_dir}")
+    print(f"wrote {cfg.path}\n  roots: {', '.join(roots)}\n  index: {cfg.index}")
     cfg = core.reload()
     if not a.no_build:
         c, _ = core.connect()
@@ -126,16 +124,6 @@ def cmd_find(c, a):
         print("   'where are we on X'? → rerun with --recent (the most relevant, newest first)")
     print("   survey, multi-part question, or output you cut? before answering → sieve gaps " + " ".join(_quote(q) for q in a.queries) + " --transcript auto")
     return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale)}}
-
-
-def cmd_cast(c, a):
-    out = core.cast(c, a.queries, a.n, a.within, a.since)
-    Path(a.out).expanduser().write_text(json.dumps(out, indent=1))
-    print(f"{len(out['candidates'])} candidates in {len(out['threads'])} threads → {a.out}")
-    for g in out["threads"][:30]:
-        roles = ", ".join(f"{k} {v}" for k, v in g["roles"].items())
-        print(f"  thread {g['thread']:3d}  best #{min(g['members']):<3d} {len(g['members']):3d} docs  "
-              f"{roles:30s} {core.short(g['folder'])}")
 
 
 def cmd_lineage(c, path):
@@ -281,40 +269,10 @@ def cmd_doctor():
     for r in cfg.roots:
         print(f"  root {r} {'' if os.path.isdir(r) else '(MISSING)'}")
     print(f"index: {cfg.index} {'(exists, %.0f MB)' % (cfg.index.stat().st_size / 1e6) if cfg.index.exists() else '(not built yet)'}")
-    print(f"reports: {cfg.reports_dir} {'' if _writable(cfg.reports_dir) else '(not writable from here: `sieve run-dir` will use ./.sieve/runs)'}")
     for where in (Path.home() / ".claude" / "skills" / "sieve", Path.cwd() / ".claude" / "skills" / "sieve"):
         if (where / "SKILL.md").exists():
             print(f"skill: {where}")
     print("ok" if ok else "problems above")
-
-
-def _writable(folder):
-    """Can this process create files under `folder`? (Agent sandboxes often allow only the project folder.)"""
-    try:
-        Path(folder).mkdir(parents=True, exist_ok=True)
-        probe = Path(folder) / ".sieve-write-test"
-        probe.write_text("")
-        probe.unlink()
-        return True
-    except OSError:
-        return False
-
-
-def cmd_run_dir(a):
-    """Create the folder for one sieve run and print its path: the reports folder when it can be written,
-    otherwise ./.sieve/runs in the current folder (inside a sandboxed agent session, usually the project)."""
-    slug = re.sub(r"[^a-z0-9]+", "-", a.slug.lower()).strip("-")[:60] or "run"
-    name = f"{datetime.date.today().isoformat()}-{slug}"
-    for base in (core.CFG.reports_dir, Path.cwd() / ".sieve" / "runs"):
-        run = Path(base) / name
-        k = 2
-        while run.exists():
-            run, k = Path(base) / f"{name}-{k}", k + 1
-        if _writable(base):
-            run.mkdir(parents=True)
-            print(run)
-            return
-    raise SystemExit("sieve: neither the reports folder nor ./.sieve/runs can be written from here")
 
 
 def cmd_install_skill(a):
@@ -338,10 +296,6 @@ def main(argv=None):
     f.add_argument("--in", dest="within", default=""); f.add_argument("--all-terms", action="store_true")
     f.add_argument("--since")
     f.add_argument("--recent", action="store_true", help="the 50 most relevant, newest first")
-    ca = sp.add_parser("cast", help="candidates + lineage + threads as JSON (sieve stages 1-2)")
-    ca.add_argument("queries", nargs="+"); ca.add_argument("--out", required=True)
-    ca.add_argument("-n", type=int, default=60); ca.add_argument("--in", dest="within", default="")
-    ca.add_argument("--since")
     stl = sp.add_parser("stale", help="is this document still true on disk? claims beside folders and newer docs")
     stl.add_argument("file")
     g = sp.add_parser("gaps", help="matching sections the agent never read, and what summaries don't carry")
@@ -360,8 +314,6 @@ def main(argv=None):
     b = sp.add_parser("build", help="update the index"); b.add_argument("--full", action="store_true")
     sp.add_parser("stats", help="indexed documents by area")
     sp.add_parser("doctor", help="check the install")
-    rd = sp.add_parser("run-dir", help="create a folder for one sieve run and print its path")
-    rd.add_argument("slug")
     us = sp.add_parser("usage", help="summarise the local usage log"); us.add_argument("--days", type=int, default=14)
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
@@ -371,7 +323,7 @@ def main(argv=None):
         return usage.summary(a.days)
     t0 = time.time()
     out = _dispatch(a)
-    if a.cmd in ("find", "cast", "lineage", "stale", "gaps", "show", "tree"):
+    if a.cmd in ("find", "lineage", "stale", "gaps", "show", "tree"):
         from . import usage
         info = out if isinstance(out, dict) else {}
         usage.record(a.cmd, a, time.time() - t0, info.get("results"), {k: v for k, v in info.items() if k != "results"})
@@ -386,8 +338,6 @@ def _dispatch(a):
         return cmd_doctor()
     if a.cmd == "install-skill":
         return cmd_install_skill(a)
-    if a.cmd == "run-dir":
-        return cmd_run_dir(a)
     if a.cmd in ("tree", "show"):
         fp = Path(a.file).expanduser()
         secs = doc_sections(str(fp), fp.read_text(errors="replace"))
@@ -412,8 +362,6 @@ def _dispatch(a):
     out = None
     if a.cmd == "find":
         out = cmd_find(c, a)
-    elif a.cmd == "cast":
-        cmd_cast(c, a)
     elif a.cmd == "lineage":
         cmd_lineage(c, os.path.abspath(os.path.expanduser(a.file)))
     elif a.cmd == "stale":
