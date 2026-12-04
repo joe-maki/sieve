@@ -481,6 +481,54 @@ def group(path):
     return "/".join(parts[:3] if len(parts) > 3 else parts[:-1]) or parts[0]
 
 
+# ---------- recency: when a unit of work last changed on disk ----------
+
+_ACTIVITY = {}
+
+
+def folder_activity(d, cap=5000):
+    """(newest mtime, file count, capped?) over a folder's subtree, counting every file on disk (not only
+    indexed documents) and the folders themselves: a folder's mtime moves whenever a file is added or removed,
+    so big output folders still register when the walk is capped."""
+    if d in _ACTIVITY:
+        return _ACTIVITY[d]
+    newest, files, seen, stack = 0.0, 0, 0, [d]
+    while stack and seen < cap:
+        cur = stack.pop()
+        try:
+            newest = max(newest, os.stat(cur).st_mtime)
+        except OSError:
+            continue
+        for e in _scan(cur):
+            seen += 1
+            if e.name.startswith("."):
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name not in CFG.data["skip_dir_names"]:
+                        stack.append(e.path)
+                elif e.is_file(follow_symlinks=False):
+                    files += 1
+                    newest = max(newest, e.stat(follow_symlinks=False).st_mtime)
+            except OSError:
+                pass
+    _ACTIVITY[d] = (newest, files, bool(stack))
+    return _ACTIVITY[d]
+
+
+def thread_activity(path):
+    """Last change in the document's own unit of work, or None when that unit is a root or a shelf of many
+    folders (a root is always recently active, so its date says nothing about this document)."""
+    t = thread_of(path)
+    if _is_container(t):
+        return None
+    return t, folder_activity(t)
+
+
+def day(ts):
+    return str(datetime.date.fromtimestamp(ts))
+
+
 # ---------- threads ----------
 
 _SUBDIRS = {}

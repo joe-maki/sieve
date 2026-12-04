@@ -2,9 +2,12 @@
 
   sieve init FOLDER [FOLDER ...]       write a config that indexes these folders, then build
   sieve add-root FOLDER                index one more folder
-  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--all-terms]
+  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms]
   sieve cast "wording" ... --out FILE.json [-n 60]     candidates + lineage + threads, as JSON
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
+  sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
+  sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
+  sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
   sieve run-dir SLUG                   create a folder for one sieve run and print its path
@@ -13,7 +16,7 @@
 Matching is by word. Give several wordings of one question: results are fused by reciprocal rank, so
 documents that several wordings agree on rise. See README.md.
 """
-import argparse, collections, datetime, json, os, re, shutil, sqlite3, sys
+import argparse, collections, datetime, json, os, re, shutil, sqlite3, sys, time
 from pathlib import Path
 
 from . import core
@@ -52,22 +55,77 @@ def cmd_add_root(a):
     print(f"added {r} to {cfg.path}; run `sieve build` (or any `find`) to index it")
 
 
+HUB_MIN = 8            # cited by at least this many documents: worth a `sieve lineage`
+STALE_DAYS = 7         # the document's own folder changed this many days after it: worth a `sieve stale`
+
+
+def _quote(q):
+    return '"' + q.replace('"', '\\"') + '"'
+
+
 def cmd_find(c, a):
     ranked, capped = core.rank_many(c, a.queries, a.within, a.since, a.all_terms)
     multi = len(a.queries) > 1
-    for path, mt, hits, ss, sc, by in ranked[:a.n]:
+    pool = ranked[:200]
+    act = {}                                          # path -> (thread folder, newest mtime) or None
+    for p, *_ in pool[:60]:
+        ta = core.thread_activity(p)
+        act[p] = (ta[0], ta[1][0]) if ta else None
+    if a.recent:            # the 50 most relevant, newest first by the document's own date (a busy shared
+        pool = sorted(pool[:50], key=lambda r: r[1], reverse=True)   # folder would float everything in it)
+    now = datetime.datetime.now().timestamp()
+    top30 = ranked[:30]                     # newest among the relevant, not among everything that shares a word
+    newest = sorted(top30, key=lambda r: r[1], reverse=True)[:3]
+    week = sum(1 for r in top30 if now - r[1] < 7 * 86400)
+    if newest:
+        print("newest of the top 30: " + " · ".join(f"{core.short(p)} ({core.day(mt)}, #{ranked.index(r) + 1})"
+                                                    for r in newest for p, mt in [r[:2]])
+              + f"\n{week} of the top 30 changed in the last 7 days"
+              + (" · newest first (--recent)" if a.recent else ""))
+    hubs, stale = [], []
+    for path, mt, hits, ss, sc, by in pool[:a.n]:
         which = f", wordings {','.join(str(q + 1) for q, _ in by)}" if multi else ""
-        print(f"\n{path.replace(core.HOME, '~')}  ({datetime.date.fromtimestamp(mt)}, {hits} section hits{which})")
-        print(f"   [{core.tag(core.lineage(c, path))}]")
+        print(f"\n{path.replace(core.HOME, '~')}  ({core.day(mt)}, {hits} section hits{which})")
+        lin = core.lineage(c, path)
+        extra = []
+        citers = {p for p, _, _ in lin["cited_by"]}
+        if len(citers) >= HUB_MIN:
+            top = lin["cited_by"][0][0]                # cited_by is newest first
+            tmt = c.execute("select mtime from docs where path=?", (top,)).fetchone()
+            extra.append(f"hub: newest citer {core.day(tmt[0]) if tmt else '?'} {os.path.basename(top)}")
+            hubs.append((path, len(citers)))
+        if path not in act:
+            t = core.thread_activity(path)
+            act[path] = (t[0], t[1][0]) if t else None
+        ta = act[path]
+        if ta:
+            gap = (ta[1] - mt) / 86400
+            if gap >= STALE_DAYS:
+                extra.append(f"⚑ its folder changed {gap:.0f} d after it ({core.day(ta[1])})")
+                if core.kind_of(path) == "doc":       # a data file's folder moving is normal; prose may be stale
+                    stale.append((path, gap))
+            else:
+                extra.append(f"folder last active {core.day(ta[1])}")
+        print(f"   [{core.tag(lin)}{' · ' + ' · '.join(extra) if extra else ''}]")
         for crumb, title, line, snip, num in ss[:2]:
             print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
             print("      " + " ".join(snip.split())[:260])
-    shown = {r[0] for r in ranked[:a.n]}
+    shown = {r[0] for r in pool[:a.n]}
     rest = collections.Counter(core.group(r[0]) for r in ranked[:200] if r[0] not in shown)
     print(f"\n{len(ranked)} documents matched{' (section cap reached)' if capped else ''}, "
           f"{min(a.n, len(ranked))} shown. Next best (to rank 200), by area; narrow with --in:")
     for g, k in rest.most_common(25):
         print(f"   {k:4d}  {g}")
+    # next steps: only the ones this result calls for, plus the coverage check before answering
+    print("\nNext steps for this result:")
+    for p, k in sorted(hubs, key=lambda x: -x[1])[:2]:
+        print(f"   hub (cited by {k}): an error in it spreads → sieve lineage {p.replace(core.HOME, '~')}")
+    for p, g in stale[:3]:                            # in relevance order
+        print(f"   its folder moved on ({g:.0f} d) → check it against disk: sieve stale {p.replace(core.HOME, '~')}")
+    if not a.recent:
+        print("   'where are we on X'? → rerun with --recent (the most relevant, newest first)")
+    print("   survey, multi-part question, or output you cut? before answering → sieve gaps " + " ".join(_quote(q) for q in a.queries) + " --transcript auto")
+    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale)}}
 
 
 def cmd_cast(c, a):
@@ -106,6 +164,87 @@ def cmd_lineage(c, path):
             print(f"  ⚑ {label}:")
             for p, n, t in rows[:6]:
                 print(f"     {core.short(p)}:{n}  {t[:150]}")
+
+
+COUNT_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?\s+(?:[\w'-]+\s+){0,2}(?:files?|books?|docs?|documents?|items?|texts?|novels?|"
+                      r"chapters?|epubs?|rows?|sheets?|runs?|stories|story|samples?|records?|entries|titles?|"
+                      r"paragraphs?|scenes?|authors?|folders?|tests?|cases?)\b", re.I)
+STATE_RE = re.compile(r"(?:\b(?:acquired?|downloaded|fetched|bought|done|complete[d]?|remaining|pending|"
+                      r"to do|todo|not (?:yet )?(?:run|started|done))\b.{0,30}\b\d[\d,]*\b|"
+                      r"\b\d[\d,]*\b.{0,30}\b(?:acquired|downloaded|fetched|bought|done|complete[d]?|remaining|pending)\b)", re.I)
+
+
+def cmd_stale(c, path):
+    """Is this document still true on disk? Its date against its folder, newer documents beside it, its own
+    count and status claims next to what the folders it cites hold now, and newer documents citing it.
+    Retrieval only: sieve sets claims beside the disk; the reader decides whether they disagree."""
+    st = os.stat(path)
+    mt = st.st_mtime
+    lin = core.lineage(c, path)
+    print(f"{core.short(path)}  (modified {core.day(mt)})\n  [{core.tag(lin)}]")
+    ta = core.thread_activity(path)
+    unit = ta[0] if ta else os.path.dirname(path)
+    if ta:
+        newest, nfiles, capped = ta[1]
+        gap = (newest - mt) / 86400
+        print(f"  its folder {core.short(unit)}: last change {core.day(newest)}"
+              f"{f' ({gap:+.0f} d vs this doc)' if abs(gap) >= 1 else ''}, {nfiles}{'+' if capped else ''} files")
+    newer = c.execute("select path, mtime from docs where path like ? and path<>? and mtime>? order by mtime desc",
+                      (unit.rstrip('/') + '/%', path, mt + 86400)).fetchall()
+    newer_data = [x for x in newer if core.kind_of(x[0]) != "doc"]
+    newer = [x for x in newer if core.kind_of(x[0]) == "doc"]
+    if newer or newer_data:
+        print(f"\n  newer documents in the same folder ({len(newer)}"
+              f"{f', plus {len(newer_data)} newer indexed data files' if newer_data else ''}):")
+        for p, m in newer[:10]:
+            t = c.execute("select title from secs where doc=(select id from docs where path=?) order by id limit 1",
+                          (p,)).fetchone()
+            print(f"     {core.day(m)}  {os.path.relpath(p, unit)}  {('— ' + t[0][:70]) if t and t[0] else ''}")
+    # newer documents ELSEWHERE on its topic: its own title as the query, dated after it, outside its folder.
+    # A stale count is usually corrected in a later doc somewhere else (a handoff, an evidence note).
+    t = c.execute("select title from secs where doc=(select id from docs where path=?) order by id limit 1",
+                  (path,)).fetchone()
+    title = re.sub(r"\(?\d{4}-\d\d-\d\d\)?|[`*_#:()\[\]]", " ", (t[0] if t else "") or os.path.basename(path))
+    if len(title.split()) >= 2:
+        since = core.day(mt + 86400)
+        ranked, _ = core.rank_many(c, [title], since=since)
+        far = [(p, m) for p, m, *_ in ranked if not p.startswith(unit.rstrip("/") + "/") and p != path][:6]
+        if far:
+            print(f"\n  newer documents elsewhere on its topic (query: its title, after {since}):")
+            for p, m in far:
+                print(f"     {core.day(m)}  {core.short(p)}")
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    claims = [(n, l.strip()) for n, l in enumerate(lines, 1) if COUNT_RE.search(l) or STATE_RE.search(l)]
+    if claims:
+        print(f"\n  count and status claims in it ({len(claims)}; compare with disk below):")
+        for n, l in claims[:15]:
+            print(f"     :{n}  {l[:170]}")
+    targets = sorted(set(lin["cites"].get("dir", [])) | {os.path.dirname(t) for t in lin["cites"].get("data", [])})
+    if targets:
+        print(f"\n  folders it cites, on disk now:")
+        for d in targets[:15]:
+            newest, nfiles, capped = core.folder_activity(d)
+            gap = (newest - mt) / 86400
+            print(f"     {core.short(d)}/  {nfiles}{'+' if capped else ''} files, last change {core.day(newest)}"
+                  f"{f' ({gap:+.0f} d)' if gap >= 1 else ''}")
+    later = []
+    for p, n, ctx in lin["cited_by"]:
+        m = c.execute("select mtime from docs where path=?", (p,)).fetchone()
+        if m and m[0] > mt + 86400:
+            later.append((m[0], p, n, ctx))
+    if later:
+        print(f"\n  newer documents citing it ({len({p for _, p, _, _ in later})}): where an error in it may have spread")
+        for m, p, n, ctx in later[:8]:
+            flag = " ⚑" if core.CFG.status_re.search(ctx) else ""
+            print(f"     {core.day(m)}  {core.short(p)}:{n}{flag}")
+    if lin["status_here"]:
+        print(f"\n  ⚑ status words inside it:")
+        for n, t in lin["status_here"][:6]:
+            print(f"     :{n}  {t[:150]}")
+    print("\nPointers only: sieve doesn't judge whether a claim is still true. Open the newer docs and folders.")
 
 
 def show_section(secs, where):
@@ -198,10 +337,22 @@ def main(argv=None):
     f.add_argument("queries", nargs="+"); f.add_argument("-n", type=int, default=15)
     f.add_argument("--in", dest="within", default=""); f.add_argument("--all-terms", action="store_true")
     f.add_argument("--since")
+    f.add_argument("--recent", action="store_true", help="the 50 most relevant, newest first")
     ca = sp.add_parser("cast", help="candidates + lineage + threads as JSON (sieve stages 1-2)")
     ca.add_argument("queries", nargs="+"); ca.add_argument("--out", required=True)
     ca.add_argument("-n", type=int, default=60); ca.add_argument("--in", dest="within", default="")
     ca.add_argument("--since")
+    stl = sp.add_parser("stale", help="is this document still true on disk? claims beside folders and newer docs")
+    stl.add_argument("file")
+    g = sp.add_parser("gaps", help="matching sections the agent never read, and what summaries don't carry")
+    g.add_argument("queries", nargs="+"); g.add_argument("-n", type=int, default=25)
+    g.add_argument("--pool", type=int, default=60, help="top sections to check (default 60)")
+    g.add_argument("--seen", nargs="*", default=[], help="PATH or PATH:A-B already read")
+    g.add_argument("--transcript", help="a Claude Code transcript (.jsonl), or `auto` for this folder's live session: "
+                   "what its tool calls returned counts as read")
+    g.add_argument("--in", dest="within", default=""); g.add_argument("--since")
+    g.add_argument("--json", help="also write the result as JSON to this file")
+    g.add_argument("--data", action="store_true", help="include data files (JSON, YAML, text records)")
     li = sp.add_parser("lineage", help="where a document sits relative to its evidence"); li.add_argument("file")
     t = sp.add_parser("tree", help="section outline with line numbers"); t.add_argument("file")
     s = sp.add_parser("show", help="the section holding a line, or section #N")
@@ -211,10 +362,22 @@ def main(argv=None):
     sp.add_parser("doctor", help="check the install")
     rd = sp.add_parser("run-dir", help="create a folder for one sieve run and print its path")
     rd.add_argument("slug")
+    us = sp.add_parser("usage", help="summarise the local usage log"); us.add_argument("--days", type=int, default=14)
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
     a = ap.parse_args(argv)
+    if a.cmd == "usage":
+        from . import usage
+        return usage.summary(a.days)
+    t0 = time.time()
+    out = _dispatch(a)
+    if a.cmd in ("find", "cast", "lineage", "stale", "gaps", "show", "tree"):
+        from . import usage
+        info = out if isinstance(out, dict) else {}
+        usage.record(a.cmd, a, time.time() - t0, info.get("results"), {k: v for k, v in info.items() if k != "results"})
 
+
+def _dispatch(a):
     if a.cmd == "init":
         return cmd_init(a)
     if a.cmd == "add-root":
@@ -246,12 +409,28 @@ def main(argv=None):
             print(n, g)
         return
     core.refresh(c, writable)
+    out = None
     if a.cmd == "find":
-        cmd_find(c, a)
+        out = cmd_find(c, a)
     elif a.cmd == "cast":
         cmd_cast(c, a)
     elif a.cmd == "lineage":
         cmd_lineage(c, os.path.abspath(os.path.expanduser(a.file)))
+    elif a.cmd == "stale":
+        cmd_stale(c, os.path.abspath(os.path.expanduser(a.file)))
+    elif a.cmd == "gaps":
+        from . import gaps as G
+        tr = G.auto_transcript() if a.transcript == "auto" else a.transcript
+        if a.transcript == "auto":
+            print(f"[gaps] transcript: {tr or 'none found for this folder'}", file=sys.stderr)
+        seen_text = G.seen_from_transcript(os.path.expanduser(tr)) if tr else set()
+        res = G.gaps(c, a.queries, seen_text, G.parse_seen_args(a.seen), a.n, a.within, a.since, a.pool, a.data)
+        G.render(res, a.n)
+        st = collections.Counter(x["state"] for x in res["sections"])
+        out = {"results": st["unseen"] + st["glimpsed"], "seen": st["seen"], "transcript_found": bool(tr)}
+        if a.json:
+            Path(a.json).expanduser().write_text(json.dumps(res, indent=1))
+    return out
 
 
 if __name__ == "__main__":

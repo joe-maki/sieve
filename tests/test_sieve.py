@@ -166,3 +166,167 @@ class Collection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gaps(unittest.TestCase):
+    """`sieve gaps`: coverage from a transcript, and the summary check (carried / other numbers / none)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from sieve import gaps as G
+        cls.G = G
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = os.path.realpath(cls.tmp.name)
+        r = os.path.join(t, "work")
+        cls.reg = write(r, "metrics/CATALOG.md", "\n".join([
+            "# Catalog",
+            "### Throughput gate (`throughput-gate`)",
+            "- result: batching lifted paragraph throughput from 41.5 to 87.25 per second on the laptop",
+            "- caveat: measured on one laptop only, never repeated elsewhere",
+            "### Latency budget (`latency-budget`)",
+            "- result: p95 paragraph latency 312.4 ms against a 250.0 ms budget on the laptop",
+            "### Cache warmup (`cache-warmup`)",
+            "- result: paragraph cache warmup took 18.75 s on a cold start, 2.40 s warm",
+            "### Queue depth (`queue-depth`)",
+            "- result: paragraph queue depth peaked at 1,204 items with 64.5 percent drained per tick",
+            ""]))
+        cls.mem = write(r, "memory/notes.md", "\n".join([
+            "# Notes",
+            "- latency-budget: p95 312.4 ms, over budget",                       # carries its numbers
+            "- cache-warmup: about 30 s cold (old run)",                         # names it, other numbers
+            ""]))
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite"),
+                                          "summary_globs": [os.path.join(r, "memory", "*.md")]}))
+        # the agent read the throughput section through a numbered Read (cat -n style prefixes)
+        cls.tr = os.path.join(t, "t.jsonl")
+        body = "\n".join(f"     {i}\t{l}" for i, l in enumerate(Path(cls.reg).read_text().splitlines()[1:4], 2))
+        Path(cls.tr).write_text(json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "x", "content": body}]}}) + "\n")
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+        cls.res = G.gaps(cls.c, ["paragraph laptop result", "throughput latency cache queue"],
+                         G.seen_from_transcript(cls.tr))
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def by_title(self, word):
+        return next(s for s in self.res["sections"] if word in s["title"])
+
+    def test_coverage_from_transcript(self):
+        self.assertEqual(self.by_title("Throughput")["state"], "seen")
+        for w in ("Latency", "Cache", "Queue"):
+            self.assertEqual(self.by_title(w)["state"], "unseen", w)
+
+    def test_summary_status(self):
+        self.assertEqual(self.by_title("Latency")["summary"], "carried")
+        self.assertEqual(self.by_title("Cache")["summary"], "other numbers")       # possibly stale
+        self.assertEqual(self.by_title("Queue")["summary"], "in no summary")
+        self.assertTrue(self.by_title("Cache")["summary_where"][0].endswith("notes.md:3"))
+
+    def test_opened_doc_lists_its_unread_sections(self):
+        reg = [d for d in self.res["opened_docs"] if d["path"] == self.reg]
+        self.assertEqual(len(reg), 1)
+        self.assertEqual({u["title"].split(" (")[0] for u in reg[0]["unread"]},
+                         {"Latency budget", "Cache warmup", "Queue depth"})
+
+    def test_seen_ranges(self):
+        rng = self.G.parse_seen_args([f"{self.reg}:5-6"])
+        res = self.G.gaps(self.c, ["paragraph laptop result"], set(), rng)
+        self.assertEqual(next(s for s in res["sections"] if "Latency" in s["title"])["state"], "seen")
+
+
+class Recency(unittest.TestCase):
+    """find's recency header, folder flag and next steps; `sieve stale` setting claims beside the disk."""
+
+    @classmethod
+    def setUpClass(cls):
+        import contextlib, io, time
+        from sieve import cli
+        cls.cli, cls.io, cls.ctx = cli, io, contextlib
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = os.path.realpath(cls.tmp.name)
+        r = os.path.join(t, "work")
+        old = time.time() - 40 * 86400
+        cls.method = write(r, "pilot/METHOD.md", "# Pilot method for the widget corpus\nResult: 0 books acquired.\n"
+                                                 "See `books/` for the download folder.\n")
+        cls.goals = write(r, "pilot/GOALS.md", "# Widget corpus goals\nAcquire every widget book.\n")
+        for i in range(12):
+            write(r, f"pilot/books/b{i}.epub", "x")
+        cls.later = write(r, "elsewhere/HANDOFF.md", "# Widget corpus pilot method: handoff\n12 books acquired so far.\n")
+        os.utime(cls.method, (old, old))
+        os.utime(cls.goals, (old + 20 * 86400,) * 2)
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def run_cli(self, fn, *args):
+        buf = self.io.StringIO()
+        with self.ctx.redirect_stdout(buf):
+            fn(self.c, *args)
+        return buf.getvalue()
+
+    def test_find_flags_folder_and_suggests_next_steps(self):
+        import argparse
+        a = argparse.Namespace(queries=["widget pilot method", "books acquired"], within="", since=None,
+                               all_terms=False, n=10, recent=False)
+        out = self.run_cli(self.cli.cmd_find, a)
+        self.assertIn("newest of the top 30", out)
+        self.assertIn("⚑ its folder changed", out)                  # METHOD.md is 40 days older than books/
+        self.assertIn("sieve stale", out)
+        self.assertIn('before answering → sieve gaps "widget pilot method" "books acquired" --transcript auto', out)
+
+    def test_stale_sets_claims_beside_disk(self):
+        out = self.run_cli(self.cli.cmd_stale, self.method)
+        self.assertIn("0 books acquired", out)                       # the claim
+        self.assertIn("12 files", out)                               # the cited folder on disk
+        self.assertIn("GOALS.md", out)                               # newer document in the same folder
+        self.assertIn("elsewhere/HANDOFF.md", out)                   # newer document elsewhere on its topic
+
+
+class Usage(unittest.TestCase):
+    """The local usage log: one row per call, a summary, and an off switch."""
+
+    def test_log_and_summary(self):
+        import argparse, contextlib, io
+        from sieve import usage
+        with tempfile.TemporaryDirectory() as t:
+            log = os.path.join(t, "u.jsonl")
+            core.CFG.data["usage_log"] = log
+            try:
+                a = argparse.Namespace(queries=["alpha beta", "gamma"], recent=True, since=None, within="")
+                usage.record("find", a, 0.5, 12, {"hints": {"hub": 1, "stale": 0}})
+                usage.record("lineage", argparse.Namespace(file="/x.md"), 0.1)
+                rows = [json.loads(l) for l in open(log)]
+                self.assertEqual([r["cmd"] for r in rows], ["find", "lineage"])
+                self.assertEqual(rows[0]["n_wordings"], 2)
+                self.assertEqual(rows[0]["flags"], ["recent"])
+                self.assertEqual(rows[0]["queries"], ["alpha beta", "gamma"])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    usage.summary(days=1)
+                self.assertIn("by command: find 1, lineage 1", buf.getvalue())
+                core.CFG.data["usage_log"] = False
+                usage.record("find", a, 0.5)
+                self.assertEqual(len(open(log).read().splitlines()), 2)
+            finally:
+                core.CFG.data.pop("usage_log", None)

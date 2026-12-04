@@ -36,7 +36,7 @@ sieve install-skill                                      # adds the Claude Code 
 sieve doctor                                             # checks Python, FTS5, config, index and skill
 ```
 
-From a clone instead: `pip install .`, or run `./sieve-dev` without installing.
+From a clone instead: `pip install .`.
 
 Then ask Claude Code things like *"what do we know about the flaky tests?"*, *"did we already try caching the
 embeddings?"*, or *"sieve: is the summary in PLAN.md grounded?"*. The skill tells Claude when and how to use the
@@ -45,12 +45,20 @@ index; you can also run the commands yourself.
 ## Commands
 
 ```
-sieve find "wording" ["another wording" ...]   ranked documents, best sections, lineage tag per document
-     -n 30  --in PATH_PART  --since 2026-01-01  --all-terms
+sieve find "wording" ["another wording" ...]   ranked documents, best sections, lineage tag per document,
+     -n 30  --in PATH_PART  --since 2026-01-01  --recent  --all-terms
+                          the newest of the top 30, a ⚑ when a document's folder changed after it, and the
+                          next steps this result calls for (lineage on hubs, stale on moved-on docs, gaps)
 sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
                           citation path to data, status words
+sieve stale FILE          is it still true on disk? its count and status claims beside the folders it cites,
+                          newer documents in its folder and elsewhere on its topic, newer documents citing it
+sieve gaps "w1" "w2" ... --transcript auto   matching sections the agent never read (from what its tool
+                          calls returned), documents it opened but mostly skipped, and sections whose numbers
+                          no summary carries (or carries different numbers: possibly stale)
 sieve show FILE LINE|#N   the section holding that line, or section N      sieve tree FILE   outline
 sieve cast "w1" "w2" ... --out run.json [-n 60]   candidates + lineage + threads as JSON (sieve stages 1-2)
+sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
 sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
 ```
 
@@ -119,9 +127,17 @@ conversation, so a sieve over hundreds of documents stays small in context.
   "max_bytes": 2000000,
   "container_subdirs": 15,
   "index": "~/.cache/sieve/index.sqlite",
-  "reports_dir": "~/.local/share/sieve/reports"
+  "reports_dir": "~/.local/share/sieve/reports",
+  "summary_globs": ["/Users/me/notes/*.md"]
 }
 ```
+
+Every call appends one line to a local usage log (`~/.cache/sieve/usage.jsonl`: time, command, wordings, flags,
+Claude Code session id, result count). It never leaves the machine; `"usage_log": false` turns it off and
+`"usage_log_queries": false` keeps the counts but drops the wordings.
+
+`summary_globs` names the documents people read instead of the records (notes, memory files, overviews), for
+`sieve gaps`' summary check. Without it, files named README, INDEX, SUMMARY, HANDOFF, STATUS, ... count.
 
 `skip` entries leave out matching paths, except file names matching `keep_names_re` (handy for keeping the
 README of an output folder). Optional: `kinds` (extension lists for `doc` / `data` / `code`) and `status_regex`.
@@ -164,7 +180,7 @@ right file; the three misses led to the "inside your home folder" rule. 61% of `
 the rest are bare names shared by several files (left unresolved on purpose), templates, or files that no longer
 exist.
 
-These are one collection's numbers, not a benchmark. `eval/run_eval.py` runs the same check on your own query set.
+These are one collection's numbers, not a benchmark.
 
 ## Limits
 
@@ -177,8 +193,7 @@ These are one collection's numbers, not a benchmark. `eval/run_eval.py` runs the
 
 ```sh
 python3 -m unittest discover tests      # builds a small made-up collection in a temp folder
-./sieve-dev find "..."                  # run from the checkout
-python3 eval/run_eval.py QUERIES.json [REWORDINGS.json] -v
+PYTHONPATH=src python3 -m sieve find "..."   # run from the checkout
 ```
 
 MIT licence.

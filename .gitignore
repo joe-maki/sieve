@@ -6,3 +6,8 @@ dist/
 *.sqlite
 eval/private/
 .sieve/
+# working notes, plans and eval tooling stay local: only the installable package is published
+PLAN*.md
+FIELD-NOTES.md
+eval/
+sieve-dev

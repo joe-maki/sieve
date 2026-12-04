@@ -1,2 +1,2 @@
 """sieve: find, rank and trace working documents on your own computer. No model, no network."""
-__version__ = "0.1.0"
+__version__ = "0.2.0"

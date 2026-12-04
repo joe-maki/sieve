@@ -1,0 +1,336 @@
+"""`sieve gaps`: what matched the question but was never read, and whether summaries carry what was found.
+
+Rigor checks for an agent that has already searched in its own way. No model, no network; meant to run in
+seconds. Two checks per matching section:
+
+  coverage   ranked sections matching the wordings, marked seen / glimpsed / unseen from what the agent
+             actually read (a transcript, or --seen paths and line ranges)
+  summaries  whether summary documents carry the section's numbers: `carried` (a summary line holds one of
+             its distinctive numbers next to its name or a shared word), `other numbers` (a summary names it
+             but with none of its numbers: possibly stale), or `in no summary`
+
+Retrieval only: string matching over files. A hit is a pointer for the agent to open, not a verdict.
+"""
+import collections, datetime, fnmatch, glob, json, os, re, time
+from pathlib import Path
+
+from . import core
+
+MIN_LINE = 25                          # shorter lines are too generic to prove a section was read
+SUMMARY_NAMES = r"^(README|INDEX|SUMMARY|HANDOFF|STATUS|OVERVIEW|MEMORY|NOTES|CHANGELOG|CLAUDE)\b"
+NUM = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w])")
+DATEISH = re.compile(r"^(19|20)\d\d$")
+STOP = set("""about above after again against among because before being below between could doesn
+during every first found from having higher into itself lower might model models more most other paragraph
+paragraphs rather score scores section should since their there these those through under until using where
+which while within without would human humans writing written prose""".split())
+
+
+# ---------- what the agent saw ----------
+
+_PREFIX = re.compile(r"^\s*(?:\S+?:)?\d+(?:[\t→]|[:\-](?=\S|\s))\s?")    # cat -n / Read / grep -n prefixes
+
+
+def _norm(s):
+    return " ".join(s.split())
+
+
+def seen_from_transcript(path):
+    """Every line of tool output in a Claude Code transcript (.jsonl), normalised, as one set. Tool-call
+    inputs are not counted: asking for a file is not reading it."""
+    out = set()
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        rows = fh.readlines()
+    for raw in rows:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        msg = d.get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            c = block.get("content")
+            texts = [c] if isinstance(c, str) else [x.get("text", "") for x in c or [] if isinstance(x, dict)]
+            for t in texts:
+                for line in t.splitlines():
+                    n = _norm(_PREFIX.sub("", line, count=1))
+                    if len(n) >= MIN_LINE:
+                        out.add(n)
+    return out
+
+
+def auto_transcript(cwd=None):
+    """This Claude Code session's transcript: by CLAUDE_CODE_SESSION_ID when set, else the newest transcript for
+    this working folder (the live session writes it last). None if neither exists."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if sid and re.fullmatch(r"[\w-]{8,80}", sid):
+        hits = glob.glob(str(Path.home() / ".claude" / "projects" / "*" / f"{sid}.jsonl"))
+        if hits:
+            return hits[0]
+    cwd = os.path.realpath(cwd or os.getcwd())
+    folder = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    files = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []
+    return str(files[0]) if files else None
+
+
+def parse_seen_args(items):
+    """--seen PATH (whole file) or PATH:A-B (lines A..B) → {path: [(a, b)]}."""
+    ranges = collections.defaultdict(list)
+    for it in items or []:
+        m = re.match(r"^(.*?)(?::(\d+)(?:-(\d+))?)?$", it)
+        p = os.path.abspath(os.path.expanduser(m.group(1)))
+        a = int(m.group(2)) if m.group(2) else 1
+        b = int(m.group(3)) if m.group(3) else (a if m.group(2) else 10 ** 9)
+        ranges[p].append((a, b))
+    return ranges
+
+
+# ---------- sections ----------
+
+def rank_sections(c, queries, within="", since=None):
+    """Sections fused across wordings by reciprocal rank (like `find`, one level down)."""
+    since_ts = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
+        if since else 0
+    score, hits = collections.Counter(), collections.defaultdict(list)
+    for qi, q in enumerate(queries):
+        words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', q)]
+        if not words:
+            continue
+        fq = " OR ".join('"%s"' % w.replace('"', "") for w in words)
+        rows = c.execute("select s.id from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
+                         "where fts match ? and d.path like ? and d.mtime>=? "
+                         f"order by bm25(fts,{','.join(map(str, core.BM25_W))}) limit {core.SECTION_CAP}",
+                         (fq, f"%{within}%", float(since_ts))).fetchall()
+        for r, (sid,) in enumerate(rows, 1):
+            score[sid] += 1 / (core.RRF_K + r)
+            hits[sid].append(qi)
+    return score, hits
+
+
+def section_rows(c, sids):
+    """id → (path, title, crumb, start line, end line, number in doc, body)."""
+    out = {}
+    if not sids:
+        return out
+    docs = collections.defaultdict(list)
+    q = ",".join("?" * len(sids))
+    for sid, doc in c.execute(f"select id, doc from secs where id in ({q})", list(sids)):
+        docs[doc].append(sid)
+    for doc, want in docs.items():
+        path = c.execute("select path from docs where id=?", (doc,)).fetchone()[0]
+        allsecs = c.execute("select id, title, crumb, line from secs where doc=? order by id", (doc,)).fetchall()
+        n_lines = None
+        for k, (sid, title, crumb, line) in enumerate(allsecs):
+            if sid not in want:
+                continue
+            nxt = next((l2 for _, _, _, l2 in allsecs[k + 1:] if l2 > line), None)
+            if nxt is None:
+                if n_lines is None:
+                    n_lines = len(file_lines(path)) or line
+                nxt = n_lines + 1
+            body = c.execute("select body from fts where rowid=?", (sid,)).fetchone()
+            out[sid] = (path, title, crumb, line, nxt - 1, k + 1, body[0] if body else "")
+    return out
+
+
+_FILE_LINES = {}
+
+
+def file_lines(path):
+    if path not in _FILE_LINES:
+        try:
+            _FILE_LINES[path] = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            _FILE_LINES[path] = []
+    return _FILE_LINES[path]
+
+
+def coverage(path, a, b, seen_text, seen_ranges):
+    """Share of a section's distinctive lines (long, unique in the file) that the agent saw."""
+    lines = file_lines(path)
+    if not lines:
+        return 0.0
+    if path in seen_ranges:
+        got = {n for lo, hi in seen_ranges[path] for n in range(max(lo, a), min(hi, b) + 1)}
+        if got:
+            return len(got) / max(1, b - a + 1)
+    counts = collections.Counter(_norm(x) for x in lines)
+    mine = [_norm(x) for x in lines[a - 1:b]]
+    distinct = [x for x in mine if len(x) >= MIN_LINE and counts[x] == 1]
+    if not distinct:
+        return 0.0
+    return sum(1 for x in distinct if x in seen_text) / len(distinct)
+
+
+# ---------- summaries ----------
+
+def summary_paths(c):
+    """Indexed documents that are summaries: user globs (config `summary_globs`) or summary-like names."""
+    globs = [os.path.expanduser(g) for g in core.CFG.data.get("summary_globs", [])]
+    name_re = re.compile(core.CFG.data.get("summary_names_re", SUMMARY_NAMES), re.I)
+    out = []
+    for (p,) in c.execute("select path from docs"):
+        # configured globs win; summary-like file names are the fallback for a config that names none
+        if (any(fnmatch.fnmatch(p, g) for g in globs) if globs else name_re.match(os.path.basename(p))):
+            out.append(p)
+    return out
+
+
+_TEXT = {}
+
+
+def file_text(path):
+    if path not in _TEXT:
+        _TEXT[path] = "\n".join(file_lines(path))
+    return _TEXT[path]
+
+
+def distinctive_numbers(text):
+    out = set()
+    for t in NUM.findall(text):
+        u = t.replace(",", "")
+        if DATEISH.match(u):
+            continue
+        digits = u.replace(".", "").lstrip("0")
+        if ("." in u and len(digits) >= 2) or len(u) >= 3:
+            out.add(t)
+    return out
+
+
+def name_keys(title):
+    """How a summary would name this section: a backticked id in the title, else the title itself."""
+    ids = re.findall(r"`([^`]{3,80})`", title)
+    plain = re.sub(r"\s*\(`[^`]+`\)\s*$", "", title).strip()
+    keys = set(ids)
+    if len(plain) >= 8:
+        keys.add(plain)
+    return keys
+
+
+def title_words(title):
+    return {w.lower()[:5] for w in re.findall(r"[A-Za-z][A-Za-z-]{4,}", title) if w.lower() not in STOP}
+
+
+def summary_status(title, body, own_path, summaries):
+    """carried / other numbers / in no summary, with up to 3 pointers each."""
+    nums = distinctive_numbers(body)
+    keys = name_keys(title)
+    words = title_words(title)
+    num_re = re.compile(r"(?<![\w.])(?:" + "|".join(sorted(map(re.escape, nums), key=len, reverse=True)) + r")(?![\w])") \
+        if nums else None
+    key_re = re.compile("|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)), re.I) if keys else None
+    carried, named = [], []
+    for sp in summaries:
+        if sp == own_path:
+            continue
+        txt = file_text(sp)
+        if not ((key_re and key_re.search(txt)) or (num_re and num_re.search(txt))):
+            continue                                  # one C-speed pass rules out most files
+        for i, line in enumerate(file_lines(sp), 1):
+            has_key = bool(key_re and key_re.search(line))
+            got = set(num_re.findall(line)) if num_re else set()
+            if got:
+                low = line.lower()
+                shared = any(re.search(r"\b" + re.escape(w), low) for w in words)
+                # its name with one of its numbers, or two of its numbers beside a word of its title
+                if has_key or (shared and len(got) >= 2):
+                    carried.append(f"{sp}:{i}")
+                    continue
+            if has_key and not got:
+                named.append(f"{sp}:{i}")
+    if carried:
+        return "carried", carried[:3], len(nums)
+    if named:
+        return "other numbers", named[:3], len(nums)
+    return "in no summary", [], len(nums)
+
+
+# ---------- command ----------
+
+def gaps(c, queries, seen_text=(), seen_ranges=None, n=25, within="", since=None, pool=60, data=False):
+    t0 = time.time()
+    seen_ranges = seen_ranges or {}
+    score, hits = rank_sections(c, queries, within, since)
+    ranked = [sid for sid, _ in score.most_common(pool * 8)]
+    rows = section_rows(c, ranked)
+    if not data:      # records (JSON/YAML/TXT) match prose wordings by accident; leave them to `find`
+        ranked = [s for s in ranked if s in rows and core.kind_of(rows[s][0]) == "doc"]
+    top = ranked[:pool]
+    summaries = summary_paths(c)
+    out = []
+    for r, sid in enumerate(top, 1):
+        if sid not in rows:
+            continue
+        path, title, crumb, a, b, num, body = rows[sid]
+        cov = coverage(path, a, b, seen_text, seen_ranges)
+        state = "seen" if cov >= 0.3 else "glimpsed" if cov > 0 else "unseen"
+        status, where, n_nums = summary_status(title, body, path, summaries)
+        out.append({"rank": r, "path": path, "line": a, "end": b, "section": num, "title": title,
+                    "crumb": crumb, "wordings": sorted(set(hits[sid])), "coverage": round(cov, 2), "state": state,
+                    "numbers": n_nums, "summary": status, "summary_where": where,
+                    "is_summary": path in set(summaries)})
+    # depth: documents the agent opened (some section read) but mostly didn't read, with their matching unread
+    # sections in rank order. This is the "opened the registry, read 5 % of it" case.
+    by_doc = collections.defaultdict(list)
+    for r, sid in enumerate(ranked, 1):
+        if sid in rows:
+            by_doc[rows[sid][0]].append((r, sid))
+    opened = []
+    for path, lst in by_doc.items():
+        if len(lst) < 3:
+            continue
+        cov = [(r, sid, coverage(rows[sid][0], rows[sid][3], rows[sid][4], seen_text, seen_ranges)) for r, sid in lst]
+        if not any(cv >= 0.3 for _, _, cv in cov):
+            continue
+        unread = [(r, sid) for r, sid, cv in cov if cv < 0.3]
+        if not unread:
+            continue
+        opened.append({"path": path, "matching_sections": len(lst), "read": len(lst) - len(unread),
+                       "unread": [{"rank": r, "line": rows[sid][3], "section": rows[sid][5], "title": rows[sid][1],
+                                   "numbers": len(distinctive_numbers(rows[sid][6]))} for r, sid in unread]})
+    opened.sort(key=lambda d: -len(d["unread"]))
+    return {"wordings": list(queries), "sections_matched": len(score), "pool": len(out),
+            "seconds": round(time.time() - t0, 2), "summaries_checked": len(summaries), "sections": out,
+            "opened_docs": opened}
+
+
+def render(res, n=25, show=print):
+    secs = res["sections"]
+    st = collections.Counter(s["state"] for s in secs)
+    show(f"gaps · {len(res['wordings'])} wordings · {res['sections_matched']} sections matched · top {res['pool']} "
+         f"checked: {st['seen']} seen, {st['glimpsed']} glimpsed, {st['unseen']} unseen · "
+         f"{res['summaries_checked']} summary docs · {res['seconds']}s")
+
+    def line(s):
+        # the summary check means something only for sections that carry results (2+ distinctive numbers)
+        if s["numbers"] >= 2:
+            flag = {"carried": "", "other numbers": " ⚑ summary has OTHER numbers",
+                    "in no summary": " ⚑ in no summary"}[s["summary"]]
+            tail = f" → {s['summary_where'][0].replace(core.HOME, '~')}" if s["summary_where"] else ""
+        else:
+            flag = tail = ""
+        kind = " [summary]" if s["is_summary"] else ""
+        return (f"  {core.short(s['path'])}:{s['line']} #{s['section']}  {s['title'][:80]}{kind}\n"
+                f"      rank {s['rank']} · wordings {','.join(str(w + 1) for w in s['wordings'])} · "
+                f"{s['numbers']} numbers · read {int(100 * s['coverage'])}%{flag}{tail}")
+
+    for d in res.get("opened_docs", [])[:5]:
+        show(f"\nOPENED BUT MOSTLY UNREAD: {core.short(d['path'])} · {d['read']} of {d['matching_sections']} matching "
+             f"sections read. Unread, by match (with numbers):")
+        for u in [u for u in d["unread"] if u["numbers"]][:n]:
+            show(f"  :{u['line']} #{u['section']}  {u['title'][:90]}  ({u['numbers']} numbers)")
+    unseen = [s for s in secs if s["state"] != "seen" and not s["is_summary"]]
+    show(f"\nNOT READ, ranked ({len(unseen)}; open the ones with numbers that bear on the question):")
+    for s in unseen[:n]:
+        show(line(s))
+    flagged = [s for s in secs if s["state"] == "seen" and s["summary"] != "carried" and s["numbers"] >= 2
+               and not s["is_summary"]]
+    if flagged:
+        show(f"\nREAD, but summaries don't carry its numbers ({len(flagged)}; say so in the answer, or check the summary):")
+        for s in flagged[:n]:
+            show(line(s))
+    show("\nPointers only: a match is a place to look, not a finding. `sieve show FILE '#N'` opens a section.")
