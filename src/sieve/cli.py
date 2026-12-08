@@ -16,7 +16,7 @@
                                        choice made by a cheap subagent the host agent launches (see the skill)
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
-  sieve install-skill [--project DIR]  install the Claude Code skill (default: ~/.claude/skills/sieve)
+  sieve install-skill [--project DIR] [--no-claude-md]  the skill (default ~/.claude/skills/sieve) + CLAUDE.md block
 
 Matching is by word. Give several wordings of one question: results are fused by reciprocal rank, so
 documents that several wordings agree on rise. See README.md.
@@ -278,19 +278,96 @@ def cmd_doctor():
     for r in cfg.roots:
         print(f"  root {r} {'' if os.path.isdir(r) else '(MISSING)'}")
     print(f"index: {cfg.index} {'(exists, %.0f MB)' % (cfg.index.stat().st_size / 1e6) if cfg.index.exists() else '(not built yet)'}")
-    for where in (Path.home() / ".claude" / "skills" / "sieve", Path.cwd() / ".claude" / "skills" / "sieve"):
+    mds = [b / ".claude" / "CLAUDE.md" for b in (Path.home(), Path.cwd())]
+    has_block = any(md.exists() and CLAUDE_MD_BEGIN in md.read_text() for md in mds)
+    for base in (Path.home(), Path.cwd()):
+        where = base / ".claude" / "skills" / "sieve"
         if (where / "SKILL.md").exists():
             print(f"skill: {where}")
+            if not has_block:
+                print(f"  no sieve block in {mds[0]}: Claude may skip the skill. `sieve install-skill` adds it")
     print("ok" if ok else "problems above")
 
 
+CLAUDE_MD_BEGIN = "<!-- sieve:begin"
+CLAUDE_MD_END = "<!-- sieve:end -->"
+# A skill's description only offers the skill; agents often answer from grep instead. A standing line in
+# CLAUDE.md is what gets it loaded every time (2026-12-08: a second machine with the skill alone barely used it).
+CLAUDE_MD_BLOCK = """\
+<!-- sieve:begin (written by `sieve install-skill`; it replaces this block on every run) -->
+## Searching my documents: sieve
+
+Load the `sieve` skill (Skill tool) before the first search or file read when I ask:
+- what is known, recorded or decided about something, or for everything on a topic (an inventory, "lay of the land");
+- where things stand ("where are we on X", "pick up where we left off");
+- whether something was already done or already exists, including before planning work that may have been done;
+- whether a summary, status doc or memory note is still true.
+
+Load it even when you think you know where the answer is, or a memory note points to a file: its checks catch the
+newer document, the stale claim and the part of the question you didn't search for, in seconds. It runs alongside
+grep and reading, not instead of them. It is for documents, not code.
+
+When you hand a sweep of documents to a subagent, tell it to load the `sieve` skill too.{command_line}
+<!-- sieve:end -->
+"""
+
+
+def sieve_command_path():
+    """Where this `sieve` lives, in the form to write into CLAUDE.md (~ for the home folder), or None."""
+    p = sys.argv[0] if os.path.basename(sys.argv[0]) == "sieve" else shutil.which("sieve")
+    if not p:
+        return None
+    p = os.path.abspath(p)
+    home = str(Path.home())
+    return "~" + p[len(home):] if p.startswith(home + os.sep) else p
+
+
+def write_claude_md(path, block):
+    """Put the sieve block into PATH, replacing an earlier one. Returns added / updated / unchanged / malformed."""
+    path = Path(path)
+    text = path.read_text() if path.exists() else ""
+    start = text.find(CLAUDE_MD_BEGIN)
+    if start >= 0:
+        end = text.find(CLAUDE_MD_END, start)
+        if end < 0:
+            return "malformed"
+        end += len(CLAUDE_MD_END)
+        if text[end:end + 1] == "\n":
+            end += 1
+        new, status = text[:start] + block + text[end:], "updated"
+    else:
+        new, status = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block, "added"
+    if new == text:
+        return "unchanged"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(new)
+    return status
+
+
 def cmd_install_skill(a):
-    dest = (Path(a.project).expanduser() / ".claude" / "skills" / "sieve") if a.project \
-        else Path.home() / ".claude" / "skills" / "sieve"
+    if a.project is not None and not a.project.strip():
+        # an unset shell variable (`--project "$DIR"`) must not fall through to the home install
+        print("--project is empty: give a folder, or leave --project out to install into ~/.claude",
+              file=sys.stderr)
+        return 2
+    base = Path(a.project).expanduser() if a.project is not None else Path.home()
+    dest = base / ".claude" / "skills" / "sieve"
     if dest.exists():
         shutil.rmtree(dest)
     shutil.copytree(SKILL_SRC, dest)
     print(f"installed the sieve skill to {dest}")
+    if a.no_claude_md:
+        return 0
+    md = base / ".claude" / "CLAUDE.md"
+    cmd = sieve_command_path()
+    line = f"\nThe command is `{cmd}`; if a bare `sieve` fails, use that path." if cmd else ""
+    status = write_claude_md(md, CLAUDE_MD_BLOCK.format(command_line=line))
+    if status == "malformed":
+        print(f"{md} has `{CLAUDE_MD_BEGIN}` but no `{CLAUDE_MD_END}`: left it alone. Fix or remove the "
+              f"partial block and run this again.", file=sys.stderr)
+        return 1
+    print(f"{status} the sieve block in {md} (tells Claude when to load the skill; --no-claude-md skips this)")
+    return 0
 
 
 def main(argv=None):
@@ -347,7 +424,11 @@ def main(argv=None):
     mi.add_argument("--days", type=int, help="--list: only the last N days")
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
+    k.add_argument("--no-claude-md", action="store_true",
+                   help="don't add the block to .claude/CLAUDE.md that tells Claude when to load the skill")
     a = ap.parse_args(argv)
+    if a.cmd == "install-skill":                   # its exit code matters (installers, scripts)
+        return cmd_install_skill(a)
     if a.cmd == "usage":
         from . import usage
         return usage.summary(a.days)
@@ -379,8 +460,6 @@ def _dispatch(a):
         return cmd_add_root(a)
     if a.cmd == "doctor":
         return cmd_doctor()
-    if a.cmd == "install-skill":
-        return cmd_install_skill(a)
     if a.cmd in ("tree", "show"):
         fp = Path(a.file).expanduser()
         secs = doc_sections(str(fp), fp.read_text(errors="replace"))
