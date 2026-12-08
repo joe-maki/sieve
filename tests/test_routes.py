@@ -319,6 +319,46 @@ class Routes(unittest.TestCase):
         self.assertIn("eval-ready: 0/30", text)
         self.assertIn("gate not met", text)
 
+    # V1.2: an open belongs to the find that showed it, not just the turn's latest find
+    def test_open_goes_to_the_find_that_showed_it(self):
+        # three finds back to back, then the opens: each open belongs to the latest find that showed its document
+        self.tr().user("widget?").find(["widget speed"], [self.A, self.D]).find(["widget memory"], [self.B]) \
+            .find(["widget size"], [self.D]).read(self.A).read(self.B).read(self.C).read(self.D).save()
+        self.learn()
+        f1, f2, f3 = self.finds()
+        by = lambda f: [(o["doc"], o["in_shown"], o["shown_by"]) for o in f["opens"]]
+        self.assertEqual(by(f1), [(routes.tilde(self.A), True, "find")])
+        self.assertEqual(by(f2), [(routes.tilde(self.B), True, "find")])
+        self.assertEqual(by(f3), [(routes.tilde(self.C), False, ""),     # shown by none: stays with the latest
+                                  (routes.tilde(self.D), True, "find")])  # shown by 1 and 3: the latest wins
+
+    def test_reopened_document_moves_once(self):
+        # opened under find 1, then again after find 2 (which did not show it): one open, under find 1
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.A) \
+            .find(["widget memory"], [self.B]).read(self.A).save()
+        self.learn()
+        f1, f2 = self.finds()
+        self.assertEqual([o["doc"] for o in f1["opens"]], [routes.tilde(self.A)])
+        self.assertEqual(f2["opens"], [])
+
+    def test_open_goes_to_an_earlier_finds_wide_cast(self):
+        self.tr().user("survey the widget work").find(["widget"], [self.A]) \
+            .wide("20261207-1-ab", self.wide_result([self.C])) \
+            .find(["widget memory"], [self.B]).read(self.C).save()
+        self.learn()
+        f1, f2 = self.finds()
+        self.assertEqual([(o["doc"], o["shown_by"]) for o in f1["opens"]], [(routes.tilde(self.C), "wide")])
+        self.assertEqual(f2["opens"], [])
+
+    def test_turns_do_not_share_attribution(self):
+        # a find in an earlier turn showed A; the open in the next turn stays with that turn's find
+        self.tr().user("widget?").find(["widget speed"], [self.A]).say("ok") \
+            .user("and memory?").find(["widget memory"], [self.B]).read(self.A).save()
+        self.learn()
+        f1, f2 = self.finds()
+        self.assertEqual(f1["opens"], [])
+        self.assertEqual([(o["doc"], o["in_shown"]) for o in f2["opens"]], [(routes.tilde(self.A), False)])
+
     # V1.1: a wide cast widens what the turn's find showed
     def wide_result(self, shelf=(), also=()):
         lines = "".join(f"  {routes.tilde(p)}  (2026-12-01)  Widget\n" for p in shelf)

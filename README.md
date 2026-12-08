@@ -160,20 +160,26 @@ README of an output folder). Optional: `kinds` (extension lists for `doc` / `dat
 
 Which documents did an agent open after a `find`, and had `find` shown them? `sieve routes learn` reads Claude
 Code's transcripts (`~/.claude/projects/`, subagents included) and appends one event per `find` call (wordings, the
-documents it showed) and per indexed document opened after it in the same turn, before the next `find` (Read, `cat`,
-`sed`, `head`, `tail`, `less`, `bat`, `sieve show/tree/lineage/stale`). A document the user's own message names is
+documents it showed) and per indexed document opened after it in the same turn (Read, `cat`, `sed`, `head`, `tail`,
+`less`, `bat`, `sieve show/tree/lineage/stale`). When a turn runs several finds, an open belongs to the latest find
+that showed the document (in its own list or its wide cast), else to the latest find. A document the user's own message names is
 not counted, nor are opens in a session still running (a transcript written in the last 10 minutes waits for a later
 learn). A `sieve wide --next` result widens what the turn's find showed: documents the wide cast listed count as shown,
 so they are never scored as misses. Each open carries the document's hash when it was read and whether the answer
 named it. Learning is incremental and idempotent; `--full` re-reads everything.
 
-Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so learn at least that often. A
-SessionEnd hook in `~/.claude/settings.json` does it at the end of every session; `--hook` reads the hook's JSON,
-learns the session that just ended at once, and never fails:
+Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so learn at least that often; the store
+then holds the only copy, and `--full` can rebuild only from transcripts that still exist. Hooks in
+`~/.claude/settings.json` do it for you. `--hook` reads the hook's JSON, learns that session at once, and never fails.
+A Stop hook learns each turn as it finishes (sessions left open in a tab or editor panel may never end); a
+SessionEnd hook covers `/clear` and `/resume`. A learn that finds nothing new takes about a tenth of a second.
 
 ```json
-{"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "timeout": 60,
-  "command": "\"$HOME/bin/sieve\" routes learn --hook >/dev/null 2>&1 || true"}]}]}}
+{"hooks": {
+  "Stop": [{"hooks": [{"type": "command", "timeout": 30, "async": true,
+    "command": "\"$HOME/bin/sieve\" routes learn --hook >/dev/null 2>&1 || true"}]}],
+  "SessionEnd": [{"hooks": [{"type": "command", "timeout": 60,
+    "command": "\"$HOME/bin/sieve\" routes learn --hook >/dev/null 2>&1 || true"}]}]}}
 ```
 
 `sieve routes eval` replays the store: for each find, could the finds of *earlier sessions* with matching wordings

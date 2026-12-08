@@ -330,8 +330,8 @@ def main(argv=None):
     ro = sp.add_parser("routes", help="what each find led to: learn from transcripts, stats, replay eval")
     ro.add_argument("action", choices=["learn", "stats", "eval"])
     ro.add_argument("--full", action="store_true", help="learn: re-read every transcript")
-    ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code SessionEnd hook (reads the "
-                    "hook's JSON on stdin; learns the ended session now; never fails)")
+    ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code Stop or SessionEnd hook "
+                    "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")

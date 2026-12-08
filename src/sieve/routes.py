@@ -194,7 +194,7 @@ def read_transcript(path, docs, taint=None):
     tool call's input (the caller then drops the whole session)."""
     project, session, sub = where(path)
     exts = tuple(e.lower() for e in core.CFG.data["doc_exts"])
-    finds, turn, tainted = [], None, False
+    finds, turn, tainted, turns = [], None, False, 0
     pending = {}                           # tool_use id -> finds started by that call (waiting for the result)
 
     def close():
@@ -230,7 +230,9 @@ def read_transcript(path, docs, taint=None):
                 if taint and taint.search(text):
                     tainted = True
                 close()
-                turn = {"ts": d.get("timestamp") or "", "user": text.lower(), "answer": "", "finds": [], "cur": None}
+                turns += 1
+                turn = {"ts": d.get("timestamp") or "", "user": text.lower(), "answer": "", "finds": [], "cur": None,
+                        "n": turns}
                 continue
             if turn is None or not isinstance(content, list):
                 continue
@@ -257,7 +259,7 @@ def read_transcript(path, docs, taint=None):
                     if kind == "find":
                         f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": val, "subagent": sub,
                              "transcript": "/".join(Path(path).parts[-4 if sub else -2:]), "opens": [], "wide": [],
-                             "_seen": set()}
+                             "_seen": set(), "_turn": turn["n"]}
                         turn["finds"].append(f)
                         turn["cur"] = f
                         pending.setdefault(b.get("id"), []).append(f)
@@ -351,6 +353,39 @@ def wide_shown(w):
     return ([], "none") if WIDE_HEAD.search(out) or run is None else None
 
 
+def attribute(fs):
+    """Give each open to the find that showed it. Opens are first collected under the turn's latest find; when that
+    find did not show the document but an earlier find of the same turn did (its own list or its wide cast), the open
+    moves to the most recent such find. Needs each find's "_shown", "_src" and "_waves"; sets each open's "_by"."""
+    turns = defaultdict(list)
+    for f in fs:
+        turns[f.get("_turn")].append(f)
+    for group in turns.values():
+        moved = [[] for _ in group]
+        for i, owner in enumerate(group):
+            for o in owner["opens"]:
+                doc, to, by = untilde(o["doc"]), i, None
+                for j in range(i, -1, -1):
+                    cand = group[j]
+                    aw = o["after_wide"] if j == i else len(cand["wide"])   # an earlier find's casts were all done
+                    b = shown_by(doc, {untilde(x) for x in cand["_shown"]}, cand["_src"],
+                                 [x for x in cand["_waves"][:aw] if x])
+                    if j == i:
+                        by = b
+                    if b in ("find", "wide"):
+                        to, by = j, b
+                        if j != i:
+                            o = {**o, "after_wide": aw}
+                        break
+                moved[to].append({**o, "_by": by})
+        for f, opens in zip(group, moved):
+            seen, f["opens"] = set(), []
+            for o in sorted(opens, key=lambda o: o["open_ts"]):
+                if o["doc"] not in seen:                          # opened under two finds, both now this one's
+                    seen.add(o["doc"])
+                    f["opens"].append(o)
+
+
 # ---------- the store ----------
 
 def shown_by(doc, find_shown, find_src, waves):
@@ -406,7 +441,7 @@ def _lock(sp):
 def learn(full=False, show=print, conn=None, ended=(), settle_s=SETTLE_S):
     """Read transcripts changed since the last learn (all with full=True) and append new events.
     A transcript written in the last `settle_s` seconds may belong to a running session, whose last turn is still
-    open: it waits for a later learn, unless its session is in `ended` (a SessionEnd hook passes its own).
+    open: it waits for a later learn, unless its session is in `ended` (a Stop or SessionEnd hook passes its own).
     Returns {"files": read, "finds": new, "opens": new}."""
     done = {"files": 0, "finds": 0, "opens": 0}
     if not core.CFG.data.get("routes", True):
@@ -480,9 +515,12 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
         if where(p)[1] in tainted:
             continue
         for f in fs:
+            f["_shown"], f["_src"] = shown_for(f, usage_rows)
+            f["_waves"] = [wide_shown(w) for w in f["wide"]]  # None for wide calls that showed no documents
+        attribute(fs)
+        for f in fs:
             fid = find_id(f["session"], f["call_ts"], f["wordings"])
-            shown, src = shown_for(f, usage_rows)
-            waves = [wide_shown(w) for w in f["wide"]]       # None for wide calls that showed no documents
+            shown, src, waves = f["_shown"], f["_src"], f["_waves"]
             if fid not in have_f:
                 have_f.add(fid)
                 done["finds"] += 1
@@ -490,13 +528,12 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
                             "call_ts": f["call_ts"], "wordings": f["wordings"], "shown": shown, "shown_src": src,
                             "wide": [{"shown": x[0], "src": x[1], "ts": w["ts"]} for w, x in zip(f["wide"], waves) if x],
                             "subagent": f["subagent"], "transcript": f["transcript"]})
-            shown_abs = {untilde(x) for x in shown}
             for o in f["opens"]:
                 if (fid, o["doc"]) in have_o:
                     continue
                 have_o.add((fid, o["doc"]))
                 done["opens"] += 1
-                by = shown_by(untilde(o["doc"]), shown_abs, src, [x for x in waves[:o["after_wide"]] if x])
+                by = o["_by"]
                 new.append({"ev": "open", "v": V, "find": fid, "doc": o["doc"], "sha": o["sha"],
                             "in_shown": None if by == "?" else bool(by), "shown_by": by if by != "?" else None,
                             "cited": o["cited"], "open_ts": o["open_ts"]})
@@ -518,8 +555,9 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
 
 
 def hook_learn(stdin=None, show=print):
-    """`sieve routes learn --hook`, run by a Claude Code SessionEnd hook. The hook's JSON (stdin) names the session
-    that just ended: its transcript is complete, so it is learned now rather than after the settle window.
+    """`sieve routes learn --hook`, run by a Claude Code Stop or SessionEnd hook. The hook's JSON (stdin) names the
+    session whose turn or session just ended: its last turn is complete, so it is learned now rather than after the
+    settle window.
     Never raises: a failing hook must not disturb Claude Code."""
     try:
         src = stdin or sys.stdin
