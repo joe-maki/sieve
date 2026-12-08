@@ -2,7 +2,7 @@
 
 Written to `usage_log` in the config (default ~/.cache/sieve/usage.jsonl, beside the index, which agent sandboxes
 usually let sieve write). Never leaves the machine. `"usage_log": false` turns it off; `"usage_log_queries": false`
-keeps counts but drops the wordings themselves.
+keeps counts but drops the wordings themselves and the paths `find` returned.
 """
 import collections, datetime, json, os, time
 from pathlib import Path
@@ -32,10 +32,13 @@ def record(cmd, args, seconds, results=None, extra=None):
                "session": os.environ.get("CLAUDE_CODE_SESSION_ID"), "cwd": os.getcwd(),
                "n_wordings": len(qs) or None, "flags": flags, "seconds": round(seconds, 2), "results": results,
                "file": getattr(args, "file", None)}
-        if qs and core.CFG.data.get("usage_log_queries", True):
+        keep_text = core.CFG.data.get("usage_log_queries", True)
+        if qs and keep_text:
             row["queries"] = qs
         if extra:
             row.update(extra)
+        if not keep_text:                 # the returned paths say what was asked about as plainly as the wordings
+            row.pop("returned", None)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a") as f:
             f.write(json.dumps(row) + "\n")

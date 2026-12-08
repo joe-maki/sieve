@@ -32,7 +32,7 @@ well and silently drops the rest. A facet nobody wrote a wording for can't be fo
 | **Lookup**: "where is / did we / what did we decide" | `find`, 3–6 wordings | `path:line`; a miss stated as a miss, with what wasn't searched |
 | **Status**: "where are we on X", "pick up where we left off" | `find` on the topic, then the same wordings with `--recent` | the date of the last activity **on the topic's own folder** and what it was (see below); "nothing since <date>" when nothing is newer |
 | **Before starting work**: "has this been done", planning | `find` with words for the work and for its result | the prior work found, or a stated miss |
-| **Survey**: "what do we know", "lay of the land", inventory | `find` once per facet (or one call with a wording per facet), `lineage` on hubs, then read | which threads were read and which weren't |
+| **Survey**: "what do we know", "lay of the land", inventory, "pull together everything on X" | `find` once per facet (or one call with a wording per facet), then a **wide cast** (below), `lineage` on hubs, then read | which threads were read and which weren't |
 | **Audit**: "is X still true", "is this doc current" | `sieve stale` and `sieve lineage` on the document(s) | each claim set against what the disk and newer documents show |
 
 **Dating a topic.** The newest document that *mentions* a topic is not the last activity *on* it: a plan can be
@@ -61,6 +61,28 @@ document you will rely on; skip the rest. The table says why.
 | nothing recent on a status question | that is the answer: report the last activity date |
 | only data files (JSON, YAML) | reword toward the prose such a write-up would use |
 | a facet with no hits | reword that facet 2–3 more ways before calling it absent |
+
+## Wide cast: surveys and many-faceted questions
+
+Your wordings only reach the facets you thought of. A wide cast looks one level wider: a cheap subagent reads a
+one-line-per-folder map of everything indexed and picks the folders and facets; a second picks documents inside
+those folders; a third reads the best passages found so far and names bridge concepts, which sieve then searches.
+On 7 survey questions, find's top 30 held 19 of 40 known answer documents; a wide cast brought that to 28. It
+costs three small subagent calls and about a minute. Use it for surveys, inventories and "pull together" questions,
+and when `find` covers some facets but not others. Skip it for lookups.
+
+1. After your first `find`: `sieve wide "the user's question, verbatim" -w "wording 1" "wording 2" ...` (your
+   find wordings). It prints a run folder and a brief.
+2. Launch ONE subagent on the cheapest model available (e.g. haiku) with exactly the prompt it prints:
+   `Read RUN/brief-N-....md and follow it exactly.` Wait for it to finish.
+3. `sieve wide --next RUN`. Repeat steps 2–3 until it prints the result (three subagents in all).
+4. Treat the result like `find` output: open what bears on the question, check dates. Use the `sieve gaps` line
+   it prints (it adds the map and bridge wordings to yours) before answering.
+
+Don't read the map or the packets yourself; they are large and meant for the subagents. If a subagent didn't
+write its picks, `--next` says so: relaunch it once. If you can't launch subagents, skip the wide cast. When the
+user later names a document the answer missed, append its path and why to `RUN/missed.md`: that run becomes a
+test case.
 
 ## Hard rules (all modes)
 

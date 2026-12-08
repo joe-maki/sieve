@@ -31,6 +31,11 @@ DEFAULTS = {
     "max_bytes": 2_000_000,
     "container_subdirs": 15,
     "index": str(DEFAULT_INDEX),
+    # routes: what each find led to, learned from Claude Code transcripts by `sieve routes learn` (capture only)
+    "routes": True,                 # also needs usage_log_queries: routes store wordings
+    "routes_store": None,           # None → routes.jsonl beside the default index, never beside a test index
+    "routes_transcripts": None,     # globs; None → Claude Code's main and subagent transcripts
+    "routes_exclude": {},           # {"projects": [globs], "sessions": [ids], "text_re": "drops a whole session"}
 }
 BM25_W = (2.0, 1.5, 4.0, 1.0)                        # path, breadcrumb, title, body
 RRF_K = 60                                           # the usual reciprocal-rank-fusion constant

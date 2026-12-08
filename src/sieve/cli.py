@@ -6,7 +6,12 @@
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
+  sieve routes learn [--full] [--hook] | stats | eval [--json FILE]
+                                       what each find led to, from Claude Code transcripts (capture only)
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
+  sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
+                                       one level wider for surveys: thread map → shelf → bridge wordings, each
+                                       choice made by a cheap subagent the host agent launches (see the skill)
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
   sieve install-skill [--project DIR]  install the Claude Code skill (default: ~/.claude/skills/sieve)
@@ -80,8 +85,9 @@ def cmd_find(c, a):
                                                     for r in newest for p, mt in [r[:2]])
               + f"\n{week} of the top 30 changed in the last 7 days"
               + (" · newest first (--recent)" if a.recent else ""))
-    hubs, stale = [], []
+    hubs, stale, returned = [], [], []
     for path, mt, hits, ss, sc, by in pool[:a.n]:
+        returned.append([path.replace(core.HOME, "~"), [line for _, _, line, _, _ in ss[:2]]])
         which = f", wordings {','.join(str(q + 1) for q, _ in by)}" if multi else ""
         print(f"\n{path.replace(core.HOME, '~')}  ({core.day(mt)}, {hits} section hits{which})")
         lin = core.lineage(c, path)
@@ -123,7 +129,8 @@ def cmd_find(c, a):
     if not a.recent:
         print("   'where are we on X'? → rerun with --recent (the most relevant, newest first)")
     print("   survey, multi-part question, or output you cut? before answering → sieve gaps " + " ".join(_quote(q) for q in a.queries) + " --transcript auto")
-    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale)}}
+    # what was shown, in display order, with the section lines printed: the raw material for routes
+    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale)}, "returned": returned}
 
 
 def cmd_lineage(c, path):
@@ -307,6 +314,11 @@ def main(argv=None):
     g.add_argument("--in", dest="within", default=""); g.add_argument("--since")
     g.add_argument("--json", help="also write the result as JSON to this file")
     g.add_argument("--data", action="store_true", help="include data files (JSON, YAML, text records)")
+    wd = sp.add_parser("wide", help="one level wider for surveys: thread map → shelf → bridge wordings "
+                       "(a cheap subagent makes each choice)")
+    wd.add_argument("question", nargs="?", help="the user's question, verbatim")
+    wd.add_argument("-w", "--wordings", nargs="+", default=[], help="your find wordings")
+    wd.add_argument("--next", dest="run", metavar="RUN", help="advance a run after its subagent has finished")
     li = sp.add_parser("lineage", help="where a document sits relative to its evidence"); li.add_argument("file")
     t = sp.add_parser("tree", help="section outline with line numbers"); t.add_argument("file")
     s = sp.add_parser("show", help="the section holding a line, or section #N")
@@ -315,15 +327,29 @@ def main(argv=None):
     sp.add_parser("stats", help="indexed documents by area")
     sp.add_parser("doctor", help="check the install")
     us = sp.add_parser("usage", help="summarise the local usage log"); us.add_argument("--days", type=int, default=14)
+    ro = sp.add_parser("routes", help="what each find led to: learn from transcripts, stats, replay eval")
+    ro.add_argument("action", choices=["learn", "stats", "eval"])
+    ro.add_argument("--full", action="store_true", help="learn: re-read every transcript")
+    ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code SessionEnd hook (reads the "
+                    "hook's JSON on stdin; learns the ended session now; never fails)")
+    ro.add_argument("--json", help="eval: write the per-find rows to this file")
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
     a = ap.parse_args(argv)
     if a.cmd == "usage":
         from . import usage
         return usage.summary(a.days)
+    if a.cmd == "routes":                          # no usage row: routes reads transcripts, not documents
+        from . import routes
+        if a.action == "learn" and a.hook:
+            return routes.hook_learn()
+        if a.action == "learn":
+            c, _ = core.connect()                      # docs path/sha/mtime only; learn never writes the index
+            return routes.learn(a.full, conn=c)
+        return routes.stats() if a.action == "stats" else routes.eval_(a.json)
     t0 = time.time()
     out = _dispatch(a)
-    if a.cmd in ("find", "lineage", "stale", "gaps", "show", "tree"):
+    if a.cmd in ("find", "lineage", "stale", "gaps", "show", "tree", "wide"):
         from . import usage
         info = out if isinstance(out, dict) else {}
         usage.record(a.cmd, a, time.time() - t0, info.get("results"), {k: v for k, v in info.items() if k != "results"})
@@ -362,6 +388,16 @@ def _dispatch(a):
     out = None
     if a.cmd == "find":
         out = cmd_find(c, a)
+    elif a.cmd == "wide":
+        from . import wide
+        if a.run:
+            out = wide.advance(c, a.run)
+        elif a.question and a.wordings:
+            a.queries = a.wordings                      # logged like find's wordings
+            out = wide.start(c, a.question, a.wordings)
+        else:
+            raise SystemExit('sieve wide: give the question and your wordings (sieve wide "QUESTION" -w "w1" "w2" ...), '
+                             "or --next RUN")
     elif a.cmd == "lineage":
         cmd_lineage(c, os.path.abspath(os.path.expanduser(a.file)))
     elif a.cmd == "stale":

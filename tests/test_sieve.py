@@ -327,3 +327,23 @@ class Usage(unittest.TestCase):
                 self.assertEqual(len(open(log).read().splitlines()), 2)
             finally:
                 core.CFG.data.pop("usage_log", None)
+
+    def test_returned_paths_follow_the_query_switch(self):
+        import argparse
+        from sieve import usage
+        with tempfile.TemporaryDirectory() as t:
+            log = os.path.join(t, "u.jsonl")
+            core.CFG.data["usage_log"] = log
+            try:
+                a = argparse.Namespace(queries=["alpha"])
+                shown = {"returned": [["~/notes/a.md", [3, 40]]]}
+                usage.record("find", a, 0.5, 1, shown)
+                core.CFG.data["usage_log_queries"] = False
+                usage.record("find", a, 0.5, 1, shown)
+                rows = [json.loads(l) for l in open(log)]
+                self.assertEqual(rows[0]["returned"], [["~/notes/a.md", [3, 40]]])
+                self.assertNotIn("returned", rows[1])
+                self.assertNotIn("queries", rows[1])
+            finally:
+                core.CFG.data.pop("usage_log", None)
+                core.CFG.data.pop("usage_log_queries", None)

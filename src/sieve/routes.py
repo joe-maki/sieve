@@ -1,0 +1,673 @@
+"""Routes V1: what each `sieve find` led to, learned from Claude Code transcripts, and a replay eval.
+
+Capture only: nothing here changes what `find` shows. `learn` reads transcripts and appends events to an append-only
+store (`routes.jsonl`, beside the usage log); `stats` counts them; `eval` replays them to test whether showing past
+routes would beat both cold find and a plain popularity list. Reads files only: no model, no network.
+
+Store events (one JSON object per line, all carry "v": 1):
+  find    a `sieve find` call: session, wordings, the documents it showed (and where that list came from)
+  open    the first open of an indexed document after that find, in the same turn, before the next find
+  cursor  (size, mtime) per transcript at the end of a learn; the latest one is authoritative
+"""
+import datetime, fnmatch, glob, hashlib, json, math, os, re, shlex, sqlite3, sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from . import core
+
+V = 1
+TRANSCRIPT_GLOBS = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/*.jsonl"]
+# user records that hold text but are not the user asking something: hand-backs, notifications, injected context
+NOT_TURNS = ("<task-notification>", "<system-reminder>", "Another Claude session sent a message", "<agent-message",
+             "[Request interrupted", "<local-command", "<command-", "Caveat:")
+# names too common to count as a citation when the answer uses the bare file name
+GENERIC = {"readme.md", "handoff.md", "plan.md", "index.md", "report.md", "notes.md", "memory.md", "spec.md",
+           "summary.md", "todo.md", "changelog.md", "claude.md", "agents.md", "skill.md", "results.md", "status.md"}
+SHOWN_RE = re.compile(r"^(~?/.+?)  \((\d{4}-\d{2}-\d{2}), \d+ section hits", re.M)   # cmd_find's header line
+TRUNCATED = ("persisted-output", "Output too large")
+VALUE_FLAGS = {"-n", "--in", "--since"}
+OPENERS = re.compile(r"(?:\S*/)?(cat|sed|head|tail|less|bat|sieve\s+(?:show|tree|lineage|stale))\b(.*)", re.S)
+SEGMENTS = re.compile(r"&&|\|\||;|\n")
+USAGE_WINDOW = 120                       # seconds between a transcript's find call and its usage.jsonl row
+SETTLE_S = 600                           # a transcript written to this recently may be a session still running
+# `sieve wide --next RUN` prints documents to the host agent only at its result step
+WIDE_HEAD = re.compile(r"^Wide cast: \d+ documents", re.M)
+WIDE_LINE = re.compile(r"^  (~?/.+?)  \((?:\d{4}-\d{2}-\d{2}|\?)\)", re.M)
+WIDE_ALSO = re.compile(r"^Also picked, already in find's top \d+: (.+)$", re.M)
+BLOCK = 5                                # docs in a route or popularity block
+GATE = {"eligible": 30, "hits": 10, "ratio": 2}
+JACCARD_MIN = 0.3
+STOP = set("a an and are as at be but by can do does for from has have how i in is it its me my no not of on or our "
+           "so that the their them then there these this to was we were what when where which who why will with "
+           "you your".split())
+
+
+# ---------- paths and config ----------
+
+def store_path():
+    v = core.CFG.data.get("routes_store")
+    return Path(os.path.expanduser(v)) if v else core.DEFAULT_INDEX.parent / "routes.jsonl"
+
+
+def transcript_files():
+    globs = core.CFG.data.get("routes_transcripts") or TRANSCRIPT_GLOBS
+    return sorted({os.path.realpath(p) for g in globs for p in glob.glob(os.path.expanduser(g))})
+
+
+def where(path):
+    """(project folder name, session id, subagent?) from Claude Code's layout:
+    <projects>/<project>/<session>.jsonl and <projects>/<project>/<session>/subagents/<agent>.jsonl."""
+    p = Path(path)
+    if p.parent.name == "subagents":
+        return p.parent.parent.parent.name, p.parent.parent.name, True
+    return p.parent.name, p.stem, False
+
+
+def tilde(p):
+    return "~" + p[len(core.HOME):] if p == core.HOME or p.startswith(core.HOME + "/") else p
+
+
+def untilde(p):
+    return core.HOME + p[1:] if p == "~" or p.startswith("~/") else p
+
+
+def utc(ts):
+    """An aware datetime from a transcript timestamp (UTC, 'Z') or a usage.jsonl one (local, naive)."""
+    if not ts:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d.astimezone(datetime.timezone.utc) if d.tzinfo else d.astimezone().astimezone(datetime.timezone.utc)
+
+
+def find_id(session, call_ts, wordings):
+    return "f_" + hashlib.sha1("\0".join([session, call_ts, "\x1f".join(wordings)]).encode()).hexdigest()[:12]
+
+
+# ---------- reading one transcript ----------
+
+def _split(segment):
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def find_wordings(tokens):
+    """Wordings of a `sieve find` in one shell segment's tokens, or None when the segment runs no find."""
+    for i, t in enumerate(tokens[:-1]):
+        if os.path.basename(t) == "sieve" and tokens[i + 1] == "find":
+            out, skip = [], False
+            for r in tokens[i + 2:]:
+                if skip:
+                    skip = False
+                    continue
+                if r in ("|", ">", "2>&1") or r.startswith(("|", ">", "2>")):
+                    break
+                if r.startswith("-"):
+                    skip = r in VALUE_FLAGS
+                    continue
+                if r.startswith("[") or "/dev/" in r:
+                    continue
+                out.append(r)
+            return out
+    return None
+
+
+def wide_run(tokens):
+    """The RUN of a `sieve wide --next RUN` in one segment's tokens ("" when it can't be read, e.g. a shell
+    variable), or None when the segment isn't one."""
+    for i, t in enumerate(tokens[:-1]):
+        if os.path.basename(t) == "sieve" and tokens[i + 1] == "wide":
+            rest = tokens[i + 2:]
+            if "--next" not in rest:
+                return None                    # starting a run shows the host agent no documents
+            k = rest.index("--next")
+            run = rest[k + 1] if k + 1 < len(rest) else ""
+            return "" if "$" in run or run.startswith(("|", ">")) else run
+    return None
+
+
+def _doc_tokens(rest, exts):
+    out = []
+    for t in _split(rest):
+        t = re.sub(r":\d+(?:-\d+)?$", "", t.strip("'\"`").rstrip(".,;)"))
+        if t.lower().endswith(exts) and not t.startswith("-"):
+            out.append(t)
+    return out
+
+
+def bash_steps(cmd, cwd, exts):
+    """('find', wordings), ('wide', run) and ('open', path) steps of one shell command, in order. `cd` moves the
+    cwd for the segments after it."""
+    steps = []
+    for seg in SEGMENTS.split(cmd):
+        toks = _split(seg)
+        if toks[:1] == ["cd"] and len(toks) > 1:
+            cwd = os.path.join(cwd, os.path.expanduser(toks[1])) if cwd else toks[1]
+            continue
+        w = find_wordings(toks)
+        if w is not None:
+            steps.append(("find", w))
+            continue
+        run = wide_run(toks)
+        if run is not None:
+            steps.append(("wide", run))
+            continue
+        for part in seg.split("|"):
+            m = OPENERS.match(part.strip())
+            if m:
+                steps += [("open", _resolve(t, cwd)) for t in _doc_tokens(m.group(2), exts)]
+    return steps
+
+
+def _resolve(p, cwd):
+    p = untilde(p.replace("${HOME}", "~").replace("$HOME", "~"))
+    if not os.path.isabs(p) and cwd:
+        p = os.path.join(cwd, p)
+    return os.path.normpath(p)
+
+
+def _text_blocks(content):
+    if isinstance(content, str):
+        return [content]
+    return [b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+
+
+def _result_text(block):
+    c = block.get("content")
+    return c if isinstance(c, str) else "\n".join(_text_blocks(c))
+
+
+def _named(doc, text):
+    """The answer names this document: its last two path parts, or its basename when that isn't generic."""
+    parts = doc.split("/")
+    base = parts[-1].lower()
+    return "/".join(parts[-2:]).lower() in text or (base not in GENERIC and base in text)
+
+
+def read_transcript(path, docs, taint=None):
+    """Find calls and opens in one transcript. `docs` maps indexed path -> (sha, mtime).
+    Returns (finds, tainted): each find a dict with its opens; tainted when `taint` matches a user message or a
+    tool call's input (the caller then drops the whole session)."""
+    project, session, sub = where(path)
+    exts = tuple(e.lower() for e in core.CFG.data["doc_exts"])
+    finds, turn, tainted = [], None, False
+    pending = {}                           # tool_use id -> finds started by that call (waiting for the result)
+
+    def close():
+        if not turn:
+            return
+        said = turn["answer"].lower()
+        for f in turn["finds"]:
+            for o in f["opens"]:
+                o["cited"] = _named(o["doc"], said)
+        finds.extend(turn["finds"])
+
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            t = d.get("type")
+            if t not in ("user", "assistant"):
+                continue
+            content = (d.get("message") or {}).get("content")
+            if t == "user":
+                blocks = content if isinstance(content, list) else []
+                results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+                for b in results:
+                    for f in pending.pop(b.get("tool_use_id"), []):
+                        f["_result"] = _result_text(b)
+                if results or d.get("isMeta") or d.get("isCompactSummary"):
+                    continue
+                text = "\n".join(x for x in _text_blocks(content) if x.strip() and not x.lstrip().startswith(NOT_TURNS))
+                if not text.strip():
+                    continue
+                if taint and taint.search(text):
+                    tainted = True
+                close()
+                turn = {"ts": d.get("timestamp") or "", "user": text.lower(), "answer": "", "finds": [], "cur": None}
+                continue
+            if turn is None or not isinstance(content, list):
+                continue
+            ts, cwd = d.get("timestamp") or "", d.get("cwd") or ""
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text":
+                    turn["answer"] += "\n" + b.get("text", "")
+                    continue
+                if b.get("type") != "tool_use":
+                    continue
+                inp = b.get("input") or {}
+                if taint and taint.search(json.dumps(inp)):
+                    tainted = True
+                name = b.get("name")
+                if name == "Read":
+                    steps = [("open", _resolve(inp.get("file_path") or "", cwd))]
+                elif name == "Bash":
+                    steps = bash_steps(inp.get("command") or "", cwd, exts)
+                else:
+                    continue
+                for kind, val in steps:
+                    if kind == "find":
+                        f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": val, "subagent": sub,
+                             "transcript": "/".join(Path(path).parts[-4 if sub else -2:]), "opens": [], "wide": [],
+                             "_seen": set()}
+                        turn["finds"].append(f)
+                        turn["cur"] = f
+                        pending.setdefault(b.get("id"), []).append(f)
+                        continue
+                    f = turn["cur"]
+                    if kind == "wide":                 # widens what the turn's find showed (no find: no route)
+                        if f:
+                            w = {"run": val, "ts": ts}
+                            f["wide"].append(w)
+                            pending.setdefault(b.get("id"), []).append(w)
+                        continue
+                    if not f or val not in docs or val in f["_seen"]:
+                        continue
+                    f["_seen"].add(val)
+                    if os.path.basename(val).lower() in turn["user"]:      # the user pointed at it: not a route
+                        continue
+                    sha, mtime = docs[val]
+                    when = utc(ts)
+                    stamp = sha if when and mtime <= when.timestamp() else None   # changed since it was read
+                    f["opens"].append({"doc": tilde(val), "sha": stamp, "open_ts": ts, "after_wide": len(f["wide"])})
+    close()
+    return finds, tainted
+
+
+# ---------- the shown list ----------
+
+def load_usage():
+    """usage.jsonl find rows with their returned paths: {(session, wordings): [(utc time, [~paths])]}."""
+    from . import usage
+    p = usage.log_path()
+    rows = defaultdict(list)
+    if not p or not p.exists():
+        return rows
+    for line in p.read_text(errors="replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("cmd") != "find" or "returned" not in r or not r.get("queries"):
+            continue
+        when = utc(r.get("ts"))
+        if when:
+            rows[(r.get("session"), tuple(r["queries"]))].append([when, [x[0] for x in r["returned"]], False])
+    return rows
+
+
+def shown_for(f, usage_rows):
+    """(shown ~paths, source) for one find: the usage.jsonl row first, else the transcript's tool result."""
+    when = utc(f["call_ts"])
+    best = None
+    for row in usage_rows.get((f["session"], tuple(f["wordings"])), []):
+        gap = abs((row[0] - when).total_seconds()) if when else None
+        if gap is not None and gap <= USAGE_WINDOW and not row[2] and (best is None or gap < best[0]):
+            best = (gap, row)
+    if best:
+        best[1][2] = True                  # one row per call
+        return best[1][1], "usage"
+    out = f.get("_result")
+    if out is None or any(x in out for x in TRUNCATED):
+        return [], "none"
+    # several finds in one command share one result; each gets the whole list (a doc either showed counts as
+    # shown, so the eval's targets stay conservative)
+    return [m.group(1) for m in SHOWN_RE.finditer(out)], "transcript"
+
+
+def wide_shown(w):
+    """(shown ~paths, source) for one `sieve wide --next` call, or None when that call was not the result step.
+    The transcript text is what the agent saw; the run's result.json stands in when that text was cut."""
+    out = w.get("_result")
+    if out is None:
+        return None
+    cut = any(x in out for x in TRUNCATED)
+    if WIDE_HEAD.search(out) and not cut:
+        docs = [m.group(1) for m in WIDE_LINE.finditer(out)]
+        for m in WIDE_ALSO.finditer(out):
+            docs += [x.strip() for x in m.group(1).split(", ")]
+        return list(dict.fromkeys(docs)), "transcript"
+    if not cut:
+        return None                            # a packet step: the documents went to the subagent, not the agent
+    from .wide import runs_dir
+    run = Path(os.path.expanduser(w["run"])) if w["run"] else None
+    if run and not run.is_absolute():
+        run = runs_dir() / run
+    try:
+        rec = json.loads((run / "result.json").read_text()) if run else None
+    except (OSError, ValueError):
+        rec = None
+    done, when = utc((rec or {}).get("finished")), utc(w["ts"])
+    if rec and done and when and abs((done - when).total_seconds()) <= USAGE_WINDOW:
+        return list(dict.fromkeys(rec.get("shelf", []) + [x[0] for x in rec.get("forward", [])])), "result.json"
+    return ([], "none") if WIDE_HEAD.search(out) or run is None else None
+
+
+# ---------- the store ----------
+
+def shown_by(doc, find_shown, find_src, waves):
+    """Who showed an opened document before it was opened: "find", "wide", "" (neither), or "?" (unknown: a
+    shown list that couldn't be recovered)."""
+    if doc in find_shown:
+        return "find"
+    if any(doc in {untilde(x) for x in docs} for docs, src in waves if src != "none"):
+        return "wide"
+    if find_src == "none" or any(src == "none" for _, src in waves):
+        return "?"
+    return ""
+
+
+def read_store(path=None):
+    p = path or store_path()
+    events = []
+    if not p.exists():
+        return events
+    with open(p, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("v") == V:
+                events.append(e)
+    return events
+
+
+def _exclusions():
+    ex = core.CFG.data.get("routes_exclude") or {}
+    rx = ex.get("text_re")
+    return ex.get("projects") or [], set(ex.get("sessions") or []), re.compile(rx) if rx else None
+
+
+def _lock(sp):
+    """An exclusive lock beside the store (two sessions ending at once both learn). None where locks aren't
+    available; False when another learn holds it."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    fh = open(str(sp) + ".lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return False
+
+
+def learn(full=False, show=print, conn=None, ended=(), settle_s=SETTLE_S):
+    """Read transcripts changed since the last learn (all with full=True) and append new events.
+    A transcript written in the last `settle_s` seconds may belong to a running session, whose last turn is still
+    open: it waits for a later learn, unless its session is in `ended` (a SessionEnd hook passes its own).
+    Returns {"files": read, "finds": new, "opens": new}."""
+    done = {"files": 0, "finds": 0, "opens": 0}
+    if not core.CFG.data.get("routes", True):
+        show('routes: off ("routes": false in the config); nothing learned')
+        return done
+    if not core.CFG.data.get("usage_log_queries", True):
+        show('routes: off because "usage_log_queries" is false (routes store wordings); nothing learned')
+        return done
+    sp = store_path()
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    lock = _lock(sp)
+    if lock is False:
+        show("routes: another learn is running; nothing done (the next one catches up)")
+        return done
+    try:
+        return _learn(full, show, conn, set(ended), settle_s, done, sp)
+    finally:
+        if lock:
+            lock.close()
+
+
+def _learn(full, show, conn, ended, settle_s, done, sp):
+    events = read_store()
+    have_f = {e["id"] for e in events if e.get("ev") == "find"}
+    have_o = {(e["find"], e["doc"]) for e in events if e.get("ev") == "open"}
+    cursor = next((e["files"] for e in reversed(events) if e.get("ev") == "cursor"), {})
+    files = transcript_files()
+    live = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    projects, sessions, taint = _exclusions()
+    stat = {}
+    for p in files:
+        try:
+            st = os.stat(p)
+            stat[p] = [st.st_size, st.st_mtime]
+        except OSError:
+            continue
+    todo, skipped, now = [], 0, datetime.datetime.now().timestamp()
+    for p in stat:
+        project, session, _ = where(p)
+        running = session not in ended and (session == live or now - stat[p][1] < settle_s)
+        if running or session in sessions or any(fnmatch.fnmatch(project, g) for g in projects):
+            skipped += 1
+            continue
+        if full or cursor.get(p) != stat[p]:
+            todo.append(p)
+    # taint is per session: a match in any of the session's transcripts drops all of them
+    by_session = defaultdict(list)
+    for p in stat:
+        by_session[where(p)[1]].append(p)
+    c = conn or core.connect()[0]
+    docs = {p: (sha, mt) for p, sha, mt in c.execute("select path, sha, mtime from docs")}
+    usage_rows = load_usage()
+    read, failed, tainted = {}, set(), set()
+    for s in sorted({where(p)[1] for p in todo}):
+        for p in sorted(by_session[s]):
+            if p not in todo and not taint:
+                continue
+            try:
+                fs, bad = read_transcript(p, docs, taint)
+            except Exception as e:                       # one bad transcript must not stop the learn
+                show(f"routes: skipped {p}: {e}")
+                failed.add(p)
+                continue
+            if bad:
+                tainted.add(s)
+            if p in todo:
+                read[p] = fs
+    new = []
+    for p, fs in read.items():
+        done["files"] += 1
+        if where(p)[1] in tainted:
+            continue
+        for f in fs:
+            fid = find_id(f["session"], f["call_ts"], f["wordings"])
+            shown, src = shown_for(f, usage_rows)
+            waves = [wide_shown(w) for w in f["wide"]]       # None for wide calls that showed no documents
+            if fid not in have_f:
+                have_f.add(fid)
+                done["finds"] += 1
+                new.append({"ev": "find", "v": V, "id": fid, "session": f["session"], "turn_ts": f.get("turn_ts"),
+                            "call_ts": f["call_ts"], "wordings": f["wordings"], "shown": shown, "shown_src": src,
+                            "wide": [{"shown": x[0], "src": x[1], "ts": w["ts"]} for w, x in zip(f["wide"], waves) if x],
+                            "subagent": f["subagent"], "transcript": f["transcript"]})
+            shown_abs = {untilde(x) for x in shown}
+            for o in f["opens"]:
+                if (fid, o["doc"]) in have_o:
+                    continue
+                have_o.add((fid, o["doc"]))
+                done["opens"] += 1
+                by = shown_by(untilde(o["doc"]), shown_abs, src, [x for x in waves[:o["after_wide"]] if x])
+                new.append({"ev": "open", "v": V, "find": fid, "doc": o["doc"], "sha": o["sha"],
+                            "in_shown": None if by == "?" else bool(by), "shown_by": by if by != "?" else None,
+                            "cited": o["cited"], "open_ts": o["open_ts"]})
+    files_out = dict(cursor)
+    for p in todo:
+        if p not in failed:
+            files_out[p] = stat[p]
+    if new or files_out != cursor:     # the cursor holds every transcript (~150 B each): write it only on change
+        new.append({"ev": "cursor", "v": V, "files": files_out,
+                    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
+    with open(sp, "a") as fh:
+        for e in new:
+            fh.write(json.dumps(e) + "\n")
+    show(f"routes: read {done['files']} transcripts ({len(stat) - len(todo) - skipped} unchanged, {skipped} excluded"
+         f" or still running"
+         f"{f', {len(tainted)} sessions excluded by text_re' if tainted else ''}"
+         f"{f', {len(failed)} failed' if failed else ''}); new: {done['finds']} finds, {done['opens']} opens → {sp}")
+    return done
+
+
+def hook_learn(stdin=None, show=print):
+    """`sieve routes learn --hook`, run by a Claude Code SessionEnd hook. The hook's JSON (stdin) names the session
+    that just ended: its transcript is complete, so it is learned now rather than after the settle window.
+    Never raises: a failing hook must not disturb Claude Code."""
+    try:
+        src = stdin or sys.stdin
+        raw = "" if src.isatty() else src.read()
+        sid = (json.loads(raw) if raw.strip() else {}).get("session_id")
+        learn(show=show, conn=core.connect()[0], ended=[sid] if sid else [])
+    except (Exception, SystemExit) as e:
+        show(f"routes: hook learn failed ({e}); the next learn catches up")
+
+
+# ---------- fold, stats, eval ----------
+
+def fold(events=None):
+    """{find id: find event + "opens": [open events]}; first write wins."""
+    events = read_store() if events is None else events
+    finds = {}
+    for e in events:
+        if e.get("ev") == "find" and e["id"] not in finds:
+            finds[e["id"]] = {**e, "opens": []}
+    seen = set()
+    for e in events:
+        if e.get("ev") == "open" and e.get("find") in finds and (e["find"], e["doc"]) not in seen:
+            seen.add((e["find"], e["doc"]))
+            finds[e["find"]]["opens"].append(e)
+    return finds
+
+
+def _terms(wordings):
+    return {w for q in wordings for w in re.findall(r"[\w']+", q.lower()) if w not in STOP}
+
+
+def _fts_query(q):
+    words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', q)]
+    return " OR ".join('"%s"' % w.replace('"', "") for w in words) if words else None
+
+
+def gate_line(eligible, hits, pop):
+    if eligible >= GATE["eligible"] and hits >= GATE["hits"] and hits >= GATE["ratio"] * pop:
+        return "GATE MET"
+    ratio = f"{hits / pop:.1f}" if pop else ("∞" if hits else "–")
+    return f"gate not met (eligible {eligible}/{GATE['eligible']}, hits {hits}/{GATE['hits']}, ratio {ratio})"
+
+
+def replay(finds):
+    """Per-find rows and per-matcher totals. M2 (fts-idf) is the gate variant; M1 and M3 are information."""
+    when = {i: utc(f.get("call_ts")) for i, f in finds.items()}
+    order = sorted((f for i, f in finds.items() if when[i]), key=lambda f: (when[f["id"]], f["id"]))
+    db = sqlite3.connect(":memory:")
+    db.execute("create virtual table e using fts5(w, tokenize='porter unicode61')")
+    rows, earlier, k = [], [], 0
+    matchers = ("fts", "fts-idf", "overlap")
+    tot = {m: Counter() for m in matchers}
+    for f in order:
+        t = when[f["id"]]
+        while k < len(order) and when[order[k]["id"]] < t:
+            g = order[k]
+            db.execute("insert into e(rowid, w) values(?, ?)", (k + 1, " ".join(g["wordings"])))
+            earlier.append(g)
+            k += 1
+        if f.get("shown_src") == "none":
+            continue
+        other = [(i, g) for i, g in enumerate(earlier) if g["session"] != f["session"]]
+        shown = set(f.get("shown") or []) | {d for w in f.get("wide") or [] for d in w["shown"]}
+        targets = {o["doc"] for o in f["opens"] if o.get("in_shown") is False}
+        sessions_of = defaultdict(set)                  # doc -> earlier other sessions that opened it
+        for _, g in other:
+            for o in g["opens"]:
+                sessions_of[o["doc"]].add(g["session"])
+        S = len({g["session"] for _, g in other})
+        pop = [d for d, _ in sorted(sessions_of.items(), key=lambda kv: (-len(kv[1]), kv[0])) if d not in shown][:BLOCK]
+        ok = {i for i, _ in other}
+        fused = Counter()                               # earlier find index -> RRF over F's wordings
+        for q in f["wordings"]:
+            fq = _fts_query(q)
+            if not fq:
+                continue
+            try:
+                hits = [r - 1 for (r,) in db.execute("select rowid from e where e match ? order by bm25(e)", (fq,))]
+            except sqlite3.OperationalError:
+                continue
+            for r, i in enumerate([i for i in hits if i in ok], 1):
+                fused[i] += 1 / (core.RRF_K + r)
+        m1 = Counter()
+        for i, s in fused.items():
+            for o in earlier[i]["opens"]:
+                m1[o["doc"]] += s
+        m2 = Counter({d: s * math.log(1 + S / len(sessions_of[d])) for d, s in m1.items()})
+        mine = _terms(f["wordings"])
+        m3 = Counter()
+        for _, g in other:
+            theirs = _terms(g["wordings"])
+            j = len(mine & theirs) / len(mine | theirs) if mine | theirs else 0
+            if j >= JACCARD_MIN:
+                for o in g["opens"]:
+                    m3[o["doc"]] += j
+        row = {"id": f["id"], "session": f["session"], "call_ts": f["call_ts"], "wordings": f["wordings"],
+               "targets": sorted(targets), "popularity": pop, "matchers": {}}
+        for m, sc in zip(matchers, (m1, m2, m3)):
+            block = [d for d, _ in sorted(sc.items(), key=lambda kv: (-kv[1], kv[0])) if d not in shown][:BLOCK]
+            eligible = bool(targets) and bool(block)
+            rh, ph = len(targets & set(block)), len(targets & set(pop))
+            row["matchers"][m] = {"eligible": eligible, "block": block, "route_hits": rh, "pop_hits": ph}
+            if eligible:
+                tot[m].update({"eligible": 1, "targets": len(targets), "route_hits": rh, "pop_hits": ph,
+                               "slots": len(block), "hit_finds": int(rh > 0)})
+        rows.append(row)
+    return rows, tot
+
+
+def eval_(json_out=None, show=print):
+    finds = fold()
+    rows, tot = replay(finds)
+    scored = len(rows)
+    show(f"routes eval: {len(finds)} finds stored, {scored} with a known shown list, "
+         f"{sum(bool(r['targets']) for r in rows)} with ≥1 opened-not-shown target")
+    show(f"  {'matcher':10s} {'eligible':>8s} {'targets':>8s} {'route':>6s} {'pop':>5s} {'slots':>6s} {'hit finds':>9s}")
+    for m in ("fts", "fts-idf", "overlap"):
+        t = tot[m]
+        show(f"  {m + (' *' if m == 'fts-idf' else ''):10s} {t['eligible']:8d} {t['targets']:8d} {t['route_hits']:6d} "
+             f"{t['pop_hits']:5d} {t['slots']:6d} {t['hit_finds']:9d}")
+    g = tot["fts-idf"]
+    show(f"  * gate variant: {gate_line(g['eligible'], g['route_hits'], g['pop_hits'])}")
+    if json_out:
+        Path(json_out).expanduser().write_text(json.dumps(rows, indent=1))
+        show(f"  per-find rows → {json_out}")
+    return tot
+
+
+def stats(show=print):
+    p = store_path()
+    events = read_store()
+    if not events:
+        show(f"routes: no store yet ({p}); run `sieve routes learn`")
+        return
+    finds = fold(events)
+    opens = [o for f in finds.values() for o in f["opens"]]
+    states = Counter(("shown by wide" if o.get("shown_by") == "wide" else "shown") if o.get("in_shown") else "not shown" if o.get("in_shown") is False else "unknown"
+                     for o in opens)
+    days = sorted(f["call_ts"][:10] for f in finds.values() if f.get("call_ts"))
+    cur = next((e for e in reversed(events) if e.get("ev") == "cursor"), None)
+    _, tot = replay(finds)
+    show(f"routes store {p} ({p.stat().st_size / 1024:.0f} KB)")
+    show(f"  finds: {len(finds)} · with ≥1 open: {sum(bool(f['opens']) for f in finds.values())}"
+         f" · widened by a wide cast: {sum(bool(f.get('wide')) for f in finds.values())}"
+         f" · shown list unknown: {sum(f.get('shown_src') == 'none' for f in finds.values())}")
+    show(f"  opens: {len(opens)} (shown {states['shown']} · shown by wide {states['shown by wide']} · not shown {states['not shown']} · unknown "
+         f"{states['unknown']}) · cited in the answer: "
+         f"{(sum(bool(o.get('cited')) for o in opens) / len(opens) * 100) if opens else 0:.0f} %")
+    show(f"  sessions: {len({f['session'] for f in finds.values()})}"
+         f"{f' · {days[0]} to {days[-1]}' if days else ''}")
+    show(f"  last learn that found changes: {cur['ts'] if cur else 'never'} · eval-ready: {tot['fts-idf']['eligible']}/{GATE['eligible']}")

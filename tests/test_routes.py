@@ -1,0 +1,417 @@
+"""Routes V1: learning what each find led to from (made-up) Claude Code transcripts, and the replay eval.
+Run: python3 -m unittest discover tests"""
+import argparse, contextlib, datetime, io, json, os, sys, tempfile, time, unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from sieve import cli, core, routes  # noqa: E402
+
+NOW = time.time() + 3600                     # transcript times after the documents were written
+
+
+def iso(offset, base=None):
+    t = (base if base is not None else NOW) + offset
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def write(root, rel, text):
+    p = Path(root) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return str(p)
+
+
+class Transcript:
+    """Builds one transcript file record by record, in Claude Code's shapes."""
+
+    def __init__(self, path, cwd):
+        self.path, self.cwd, self.recs, self.t, self.n = path, cwd, [], 0, 0
+
+    def _ts(self, at=None):
+        self.t += 1
+        return at or iso(self.t)
+
+    def user(self, text, **extra):
+        self.recs.append({"type": "user", "timestamp": self._ts(), "cwd": self.cwd,
+                          "message": {"role": "user", "content": text}, **extra})
+        return self
+
+    def tool(self, name, inp, result="", at=None):
+        self.n += 1
+        tid = f"toolu_{self.n}"
+        self.recs.append({"type": "assistant", "timestamp": self._ts(at), "cwd": self.cwd,
+                          "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+        self.recs.append({"type": "api-request-blob", "timestamp": self._ts(), "message": {"content": "dup"}})
+        self.recs.append({"type": "user", "timestamp": self._ts(), "cwd": self.cwd, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": [{"type": "text", "text": result}]}]}})
+        return self
+
+    def find(self, wordings, shown=(), result=None, at=None):
+        cmd = "~/bin/sieve find " + " ".join(f'"{w}"' for w in wordings) + " -n 5 --in work 2>&1 | head -80"
+        out = result if result is not None else "".join(
+            f"\n{routes.tilde(p)}  (2026-12-01, 3 section hits)\n   [note]\n" for p in shown)
+        return self.tool("Bash", {"command": cmd, "description": "search"}, out, at)
+
+    def wide(self, run, result, at=None):
+        return self.tool("Bash", {"command": f"~/bin/sieve wide --next {run} 2>&1"}, result, at)
+
+    def read(self, path, at=None):
+        return self.tool("Read", {"file_path": path}, "text", at)
+
+    def say(self, text):
+        self.recs.append({"type": "assistant", "timestamp": self._ts(), "cwd": self.cwd,
+                          "message": {"content": [{"type": "text", "text": text}]}})
+        return self
+
+    def save(self):
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.path).write_text("".join(json.dumps(r) + "\n" for r in self.recs))
+        return self
+
+
+class Routes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = os.path.realpath(cls.tmp.name)
+        r = os.path.join(t, "work")
+        cls.A = write(r, "exp-a/alpha-notes.md", "# Widget speed\nThe widget grades 120 paragraphs per second.\n")
+        cls.B = write(r, "exp-b/beta-notes.md", "# Widget memory\nThe widget uses 2 GB.\n")
+        cls.C = write(r, "exp-c/gamma-notes.md", "# Widget plan\nMeasure the widget.\n")
+        cls.D = write(r, "exp-d/delta-notes.md", "# Widget budget\nThe widget costs 3 dollars.\n")
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(dir=self.t)
+        self.projects = os.path.join(self.d, "projects")
+        self.saved = dict(core.CFG.data)
+        core.CFG.data.update({"routes_store": os.path.join(self.d, "routes.jsonl"),
+                              "usage_log": os.path.join(self.d, "usage.jsonl"),
+                              "routes_transcripts": [os.path.join(self.projects, "*", "*.jsonl"),
+                                                     os.path.join(self.projects, "*", "*", "subagents", "*.jsonl")]})
+        self.live = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)      # the session running these tests
+
+    def tearDown(self):
+        core.CFG.data.clear()
+        core.CFG.data.update(self.saved)
+        if self.live is not None:
+            os.environ["CLAUDE_CODE_SESSION_ID"] = self.live
+
+    def tr(self, session="s1", project="-work-proj"):
+        return Transcript(os.path.join(self.projects, project, f"{session}.jsonl"), os.path.join(self.t, "work"))
+
+    def learn(self, full=False, **kw):
+        kw.setdefault("settle_s", 0)                                       # transcripts here were just written
+        return routes.learn(full, show=lambda *_: None, conn=self.c, **kw)
+
+    def finds(self):
+        return list(routes.fold().values())                               # store order = transcript order
+
+    # 1
+    def test_one_find_one_open(self):
+        self.tr().user("how fast is the widget?").find(["widget speed"], [self.A]) \
+            .read(self.A).read(self.B).say("beta-notes.md has the memory number").save()
+        got = self.learn()
+        self.assertEqual((got["finds"], got["opens"]), (1, 2))
+        [f] = self.finds()
+        self.assertEqual(f["wordings"], ["widget speed"])                  # flags, values and the pipe dropped
+        self.assertEqual(f["shown"], [routes.tilde(self.A)])
+        self.assertEqual(f["shown_src"], "transcript")
+        self.assertEqual(f["transcript"], "-work-proj/s1.jsonl")
+        opens = {o["doc"]: o for o in f["opens"]}
+        self.assertTrue(opens[routes.tilde(self.A)]["in_shown"])
+        self.assertFalse(opens[routes.tilde(self.B)]["in_shown"])
+        self.assertTrue(opens[routes.tilde(self.B)]["cited"])
+        self.assertFalse(opens[routes.tilde(self.A)]["cited"])
+        self.assertTrue(opens[routes.tilde(self.B)]["doc"].startswith("~/"))
+
+    # 2
+    def test_open_after_second_find_belongs_to_it(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.A) \
+            .find(["widget memory"], [self.B]).read(self.B).tool("Bash", {"command": f"sed -n 1,5p {self.C}"}).save()
+        self.learn()
+        f1, f2 = self.finds()
+        self.assertEqual([o["doc"] for o in f1["opens"]], [routes.tilde(self.A)])
+        self.assertEqual([o["doc"] for o in f2["opens"]], [routes.tilde(self.B), routes.tilde(self.C)])
+
+    # 3
+    def test_pointer_rule(self):
+        self.tr().user("check beta-notes.md for the widget").find(["widget memory"], [self.A]) \
+            .read(self.B).read(self.C).save()
+        self.learn()
+        [f] = self.finds()
+        self.assertEqual([o["doc"] for o in f["opens"]], [routes.tilde(self.C)])
+
+    # 4
+    def test_hand_backs_and_notifications_start_no_turn(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]) \
+            .user("Another Claude session sent a message:\n<agent-message from=\"x\">done</agent-message>") \
+            .user("<task-notification>agent finished</task-notification>") \
+            .user("Base directory for this skill: /x", isMeta=True) \
+            .user([{"type": "text", "text": "<system-reminder>context</system-reminder>"}]) \
+            .read(self.B).save()
+        self.learn()
+        [f] = self.finds()
+        self.assertEqual([o["doc"] for o in f["opens"]], [routes.tilde(self.B)])
+
+    # 5
+    def test_shown_list_sources(self):
+        at = NOW + 50
+        local = datetime.datetime.fromtimestamp(at + 3).isoformat(timespec="seconds")   # usage.jsonl: local time
+        Path(core.CFG.data["usage_log"]).write_text(json.dumps(
+            {"ts": local, "cmd": "find", "session": "s1", "queries": ["widget plan"],
+             "returned": [[routes.tilde(self.C), [1]]]}) + "\n")
+        self.tr().user("plan?").find(["widget plan"], [self.A], at=iso(50)).read(self.C) \
+            .find(["widget speed"], [self.A]).read(self.A) \
+            .find(["widget memory"], result="Output too large (40KB). Full output saved").read(self.B).save()
+        self.learn()
+        f1, f2, f3 = self.finds()
+        self.assertEqual((f1["shown_src"], f1["shown"]), ("usage", [routes.tilde(self.C)]))
+        self.assertTrue(f1["opens"][0]["in_shown"])
+        self.assertEqual((f2["shown_src"], f2["shown"]), ("transcript", [routes.tilde(self.A)]))
+        self.assertEqual((f3["shown_src"], f3["shown"]), ("none", []))
+        self.assertIsNone(f3["opens"][0]["in_shown"])
+
+    # 6
+    def test_idempotent_and_cursor(self):
+        t = self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        self.assertEqual(self.learn()["finds"], 1)
+        size = os.path.getsize(core.CFG.data["routes_store"])
+        self.assertEqual(self.learn(), {"files": 0, "finds": 0, "opens": 0})
+        self.assertEqual(os.path.getsize(core.CFG.data["routes_store"]), size)   # no change, no new cursor
+        t.user("and memory?").find(["widget memory"], [self.B]).read(self.C).save()
+        got = self.learn()
+        self.assertEqual((got["files"], got["finds"], got["opens"]), (1, 1, 1))
+        before = routes.fold()
+        self.assertEqual(self.learn(full=True)["finds"], 0)
+        self.assertEqual(routes.fold(), before)
+
+    # 7
+    def test_stamps(self):
+        sha = dict(self.c.execute("select path, sha from docs"))
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B) \
+            .read(self.C, at=iso(0, base=time.time() - 10 * 365 * 86400)).save()    # read before C was written
+        self.learn()
+        opens = {o["doc"]: o for o in self.finds()[0]["opens"]}
+        self.assertEqual(opens[routes.tilde(self.B)]["sha"], sha[self.B])
+        self.assertIsNone(opens[routes.tilde(self.C)]["sha"])
+
+    # 8
+    def test_privacy_and_exclusions(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        core.CFG.data["usage_log_queries"] = False
+        self.learn()
+        self.assertFalse(Path(core.CFG.data["routes_store"]).exists())
+        core.CFG.data["usage_log_queries"] = True
+        # a session that touched the eval material: dropped whole, its subagents too
+        self.tr("s2").user("widget?").find(["widget memory"], [self.A]).read(self.B) \
+            .tool("Bash", {"command": "cat ~/eval/cases.json"}).save()
+        Transcript(os.path.join(self.projects, "-work-proj", "s2", "subagents", "agent-1.jsonl"), self.t) \
+            .user("subagent prompt").find(["widget plan"], [self.A]).read(self.C).save()
+        self.tr("s3", project="-work-scratch-a").user("widget?").find(["widget plan"], [self.A]).read(self.C).save()
+        core.CFG.data["routes_exclude"] = {"text_re": r"cases\.json", "projects": ["*scratch-*"]}
+        self.learn()
+        self.assertEqual({f["session"] for f in self.finds()}, {"s1"})
+
+    def test_subagent_session_is_the_parent(self):
+        Transcript(os.path.join(self.projects, "-work-proj", "s9", "subagents", "agent-1.jsonl"), self.t) \
+            .user("You are a reader. Find the widget speed.").find(["widget speed"], [self.A]).read(self.B).save()
+        self.learn()
+        [f] = self.finds()
+        self.assertEqual((f["session"], f["subagent"]), ("s9", True))
+        self.assertEqual(f["transcript"], "-work-proj/s9/subagents/agent-1.jsonl")
+
+    def test_live_session_skipped(self):
+        self.tr("live").user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "live"
+        try:
+            self.assertEqual(self.learn()["finds"], 0)
+        finally:
+            del os.environ["CLAUDE_CODE_SESSION_ID"]
+        self.assertEqual(self.learn()["finds"], 1)                         # retried once the session is over
+
+    def test_shell_parsing(self):
+        tok = routes._split
+        self.assertEqual(routes.find_wordings(tok('sieve find "a b" -n 9 --since 2026-01-01 c 2>/dev/null')), ["a b", "c"])
+        self.assertEqual(routes.find_wordings(tok('/x/bin/sieve find "[a]" q > out.txt')), ["q"])
+        self.assertIsNone(routes.find_wordings(tok('grep "sieve find" log.txt')))
+        self.assertIsNone(routes.find_wordings(tok("sieve gaps x")))
+        steps = routes.bash_steps(f'cd {self.t}/work && cat exp-a/alpha-notes.md | head && ~/bin/sieve show '
+                                  f'exp-b/beta-notes.md 12', "/elsewhere", (".md",))
+        self.assertEqual(steps, [("open", self.A), ("open", self.B)])
+
+    # 9
+    def test_find_output_untouched(self):
+        a = argparse.Namespace(queries=["widget speed", "widget memory"], within="", since=None, all_terms=False,
+                               n=10, recent=False)
+        outs = []
+        for on in (True, False):
+            core.CFG.data["routes"] = on
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.cmd_find(self.c, a)
+            outs.append(buf.getvalue())
+        self.assertEqual(outs[0], outs[1])
+        self.assertIn("alpha-notes.md", outs[0])
+
+    # 10
+    def test_eval_arithmetic(self):
+        ev, n = [], [0]
+
+        def find(session, ts, wordings, opens, shown=(), not_shown=()):
+            n[0] += 1
+            fid = f"f_{n[0]:012x}"
+            ev.append({"ev": "find", "v": 1, "id": fid, "session": session, "call_ts": iso(ts), "wordings": wordings,
+                       "shown": list(shown), "shown_src": "transcript"})
+            for d in opens:
+                ev.append({"ev": "open", "v": 1, "find": fid, "doc": d, "in_shown": True})   # evidence, no targets
+            for d in not_shown:
+                ev.append({"ev": "open", "v": 1, "find": fid, "doc": d, "in_shown": False})
+            return fid
+
+        ys = [f"~/Y{i}.md" for i in range(5)]
+        find("s1", 10, ["widget speed"], ["~/X.md", "~/Z.md"])               # the route F should get
+        find("s2", 20, ["cats"], ys + ["~/Z.md"])                             # popularity favours Y*, Z
+        find("s3", 30, ["dogs"], ys + ["~/Z.md"])
+        find("s4", 40, ["widget speed"], ["~/W.md"])                         # F's own session: ignored
+        fid = find("s4", 50, ["widget speed numbers"], [], shown=["~/Z.md"], not_shown=["~/X.md"])
+        rows, tot = routes.replay(routes.fold(ev))
+        row = next(r for r in rows if r["id"] == fid)
+        for m in ("fts", "fts-idf", "overlap"):
+            got = row["matchers"][m]
+            self.assertEqual(got["block"], ["~/X.md"], m)                    # no Z (shown), no W (same session)
+            self.assertEqual((got["route_hits"], got["pop_hits"]), (1, 0), m)
+        self.assertEqual(row["popularity"], ys)
+        self.assertNotIn("~/Z.md", row["popularity"])
+        self.assertEqual(tot["fts-idf"]["eligible"], 1)
+        self.assertEqual(tot["fts-idf"]["route_hits"], 1)
+        self.assertEqual(tot["fts-idf"]["hit_finds"], 1)
+
+    # 11
+    def test_gate_line(self):
+        self.assertTrue(routes.gate_line(29, 10, 5).startswith("gate not met (eligible 29/30"))
+        self.assertEqual(routes.gate_line(30, 10, 5), "GATE MET")
+        self.assertTrue(routes.gate_line(30, 10, 6).startswith("gate not met"))
+        self.assertTrue(routes.gate_line(30, 9, 0).startswith("gate not met"))
+
+    def test_stats_and_eval_run(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        self.learn()
+        lines = []
+        routes.stats(show=lines.append)
+        routes.eval_(show=lines.append)
+        text = "\n".join(lines)
+        self.assertIn("finds: 1", text)
+        self.assertIn("not shown 1", text)
+        self.assertIn("eval-ready: 0/30", text)
+        self.assertIn("gate not met", text)
+
+    # V1.1: a wide cast widens what the turn's find showed
+    def wide_result(self, shelf=(), also=()):
+        lines = "".join(f"  {routes.tilde(p)}  (2026-12-01)  Widget\n" for p in shelf)
+        out = (f"Wide cast: {len(shelf)} documents beyond find's top 30 ({len(shelf)} picked from the shelf, 0 from "
+               f"bridge wordings)\n\nPicked from the shelf (inside the threads the map step chose):\n{lines}"
+               "\nFound through bridge wordings:\n  (none)\n")
+        if also:
+            out += "\nAlso picked, already in find's top 30: " + ", ".join(routes.tilde(p) for p in also) + "\n"
+        return out + "\nNext: open the ones that bear on the question\n"
+
+    def test_wide_result_counts_as_shown(self):
+        self.tr().user("survey the widget work").find(["widget"], [self.A]).read(self.B) \
+            .tool("Bash", {"command": '~/bin/sieve wide "survey the widget work" -w "widget"'}, "wide cast run: /x/r1") \
+            .wide("$R", "shelf: 2 threads, 9 documents listed") \
+            .wide("20261207-1-ab", self.wide_result([self.C], also=[self.D])) \
+            .read(self.C).read(self.D).read(self.A).save()
+        self.learn()
+        [f] = self.finds()
+        self.assertEqual(f["wide"][0]["shown"], [routes.tilde(self.C), routes.tilde(self.D)])
+        self.assertEqual(f["wide"][0]["src"], "transcript")
+        got = {o["doc"]: (o["in_shown"], o["shown_by"]) for o in f["opens"]}
+        self.assertEqual(got[routes.tilde(self.B)], (False, ""))        # opened before the wide result
+        self.assertEqual(got[routes.tilde(self.C)], (True, "wide"))
+        self.assertEqual(got[routes.tilde(self.D)], (True, "wide"))
+        self.assertEqual(got[routes.tilde(self.A)], (True, "find"))
+
+    def test_wide_cut_output_uses_result_json_or_is_unknown(self):
+        run = Path(self.d) / "wide" / "20261207-2-cd"
+        run.mkdir(parents=True)
+        finished = datetime.datetime.fromtimestamp(NOW + 3).isoformat(timespec="seconds")     # local, like wide
+        (run / "result.json").write_text(json.dumps({"shelf": [routes.tilde(self.C)], "forward": [], "base": [],
+                                                    "finished": finished}))
+        cut = "Output too large (40KB). Full output saved to: /x/persisted-output.txt"
+        self.tr().user("widget?").find(["widget"], [self.A]).wide(str(run), cut, at=iso(1)).read(self.C).read(self.B) \
+            .user("again?").find(["widget memory"], [self.A]).wide("$R", cut).read(self.B).save()
+        self.learn()
+        f1, f2 = self.finds()
+        self.assertEqual((f1["wide"][0]["src"], f1["wide"][0]["shown"]), ("result.json", [routes.tilde(self.C)]))
+        got = {o["doc"]: o["in_shown"] for o in f1["opens"]}
+        self.assertEqual((got[routes.tilde(self.C)], got[routes.tilde(self.B)]), (True, False))
+        self.assertEqual(f2["wide"][0]["src"], "none")
+        self.assertIsNone(f2["opens"][0]["in_shown"])                   # can't tell whether wide showed it
+
+    def test_eval_treats_wide_shown_as_shown(self):
+        ev = [{"ev": "find", "v": 1, "id": "f_1", "session": "s1", "call_ts": iso(1), "wordings": ["widget speed"],
+               "shown": [], "shown_src": "transcript"},
+              {"ev": "open", "v": 1, "find": "f_1", "doc": "~/X.md", "in_shown": True},
+              {"ev": "open", "v": 1, "find": "f_1", "doc": "~/Y.md", "in_shown": True},
+              {"ev": "find", "v": 1, "id": "f_2", "session": "s2", "call_ts": iso(2), "wordings": ["widget speed"],
+               "shown": [], "shown_src": "transcript", "wide": [{"shown": ["~/X.md"], "src": "transcript"}]},
+              {"ev": "open", "v": 1, "find": "f_2", "doc": "~/Y.md", "in_shown": False}]
+        rows, _ = routes.replay(routes.fold(ev))
+        row = next(r for r in rows if r["id"] == "f_2")
+        self.assertEqual(row["matchers"]["fts-idf"]["block"], ["~/Y.md"])     # X: shown by the wide cast
+        self.assertNotIn("~/X.md", row["popularity"])
+
+    def test_shell_parsing_wide(self):
+        tok = routes._split
+        self.assertEqual(routes.wide_run(tok("~/bin/sieve wide --next /x/run 2>&1")), "/x/run")
+        self.assertEqual(routes.wide_run(tok("sieve wide --next $R")), "")
+        self.assertIsNone(routes.wide_run(tok('sieve wide "q" -w a b')))
+        self.assertEqual(routes.bash_steps("sieve wide --next r1 && cat a.md", "/w", (".md",)),
+                         [("wide", "r1"), ("open", "/w/a.md")])
+
+    # V1.1: session end hook, settle window, lock
+    def test_recent_transcripts_wait_unless_their_session_ended(self):
+        self.tr("s1").user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        self.tr("s2").user("widget?").find(["widget memory"], [self.A]).read(self.C).save()
+        self.assertEqual(self.learn(settle_s=600)["finds"], 0)                # both may still be running
+        self.assertEqual(self.learn(settle_s=600, ended=["s1"])["finds"], 1)
+        self.assertEqual({f["session"] for f in self.finds()}, {"s1"})
+        self.assertEqual(self.learn()["finds"], 1)                           # s2 once it has settled
+
+    def test_hook_learns_the_ended_session(self):
+        self.tr("s7").user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        hook = io.StringIO(json.dumps({"session_id": "s7", "hook_event_name": "SessionEnd", "reason": "exit"}))
+        said = []
+        routes.hook_learn(stdin=hook, show=said.append)
+        self.assertEqual([f["session"] for f in self.finds()], ["s7"])
+        routes.hook_learn(stdin=io.StringIO("not json"), show=said.append)      # never raises
+        self.assertIn("hook learn failed", said[-1])
+
+    def test_a_running_learn_holds_the_lock(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        Path(core.CFG.data["routes_store"]).parent.mkdir(parents=True, exist_ok=True)
+        held = routes._lock(routes.store_path())
+        try:
+            self.assertEqual(self.learn()["finds"], 0)
+            self.assertFalse(routes.store_path().exists())
+        finally:
+            held.close()
+        self.assertEqual(self.learn()["finds"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

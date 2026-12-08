@@ -71,8 +71,13 @@ sieve stale FILE          is it still true on disk? its count and status claims 
 sieve gaps "w1" "w2" ... --transcript auto   matching sections the agent never read (from what its tool
                           calls returned), documents it opened but mostly skipped, and sections whose numbers
                           no summary carries (or carries different numbers: possibly stale)
+sieve wide "QUESTION" -w "w1" "w2" ...   then   sieve wide --next RUN   (after each subagent)
+                          one level wider for surveys: a thread map, a shelf of documents in the picked
+                          threads, and bridge wordings; the skill has a cheap subagent make each choice
 sieve show FILE LINE|#N   the section holding that line, or section N      sieve tree FILE   outline
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
+sieve routes learn [--full] [--hook] | stats | eval [--json FILE]
+                          what each find led to, from Claude Code transcripts (experimental, capture only)
 sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
 ```
 
@@ -109,6 +114,17 @@ Example result:
 - **Units of work.** "folder last active" in `find` and `stale` is dated per unit of work: the highest folder
   that sits directly inside a "container" (a root, or a folder with 15+ subfolders), such as one experiment or
   one spec folder.
+- **Wide cast.** For surveys, wordings only reach the facets someone thought of. `sieve wide` prepares three
+  packets, and a cheap model picks from each one (the host agent runs it as a subagent; sieve calls no model).
+  First comes a map with one line per unit of work (folder, newest date, document count, titles of its lead
+  documents), from which it picks folders and wordings. Then comes the shelf, the documents inside those folders
+  ranked by keyword, from which it picks documents. Last come the best passages found so far, from which it names
+  "bridge" concepts that probably have documents of their own; sieve searches those and keeps the top 10 new
+  documents. Each run is kept in a folder under `~/.cache/sieve/wide/` (question, packets, picks, result), so it
+  can be replayed or turned into a test case. On one collection, across 7 survey questions with 40 known answer
+  documents, `find`'s fused top 30 held 19. The wide cast brought that to 28 and added about 23 documents per
+  question. Dense embeddings tried on the same questions added nothing: the misses were facets nobody had
+  searched for, not synonyms.
 
 ## Configuration
 
@@ -130,8 +146,9 @@ Example result:
 ```
 
 Every call appends one line to a local usage log (`~/.cache/sieve/usage.jsonl`: time, command, wordings, flags,
-Claude Code session id, result count). It never leaves the machine; `"usage_log": false` turns it off and
-`"usage_log_queries": false` keeps the counts but drops the wordings.
+Claude Code session id, result count, and for `find` the documents it showed with their section lines). It never
+leaves the machine; `"usage_log": false` turns it off and `"usage_log_queries": false` keeps the counts but drops
+the wordings and the shown documents.
 
 `summary_globs` names the documents people read instead of the records (notes, memory files, overviews), for
 `sieve gaps`' summary check. Without it, files named README, INDEX, SUMMARY, HANDOFF, STATUS, ... count.
@@ -139,12 +156,57 @@ Claude Code session id, result count). It never leaves the machine; `"usage_log"
 `skip` entries leave out matching paths, except file names matching `keep_names_re` (handy for keeping the
 README of an output folder). Optional: `kinds` (extension lists for `doc` / `data` / `code`) and `status_regex`.
 
+## Routes (experimental, capture only)
+
+Which documents did an agent open after a `find`, and had `find` shown them? `sieve routes learn` reads Claude
+Code's transcripts (`~/.claude/projects/`, subagents included) and appends one event per `find` call (wordings, the
+documents it showed) and per indexed document opened after it in the same turn, before the next `find` (Read, `cat`,
+`sed`, `head`, `tail`, `less`, `bat`, `sieve show/tree/lineage/stale`). A document the user's own message names is
+not counted, nor are opens in a session still running (a transcript written in the last 10 minutes waits for a later
+learn). A `sieve wide --next` result widens what the turn's find showed: documents the wide cast listed count as shown,
+so they are never scored as misses. Each open carries the document's hash when it was read and whether the answer
+named it. Learning is incremental and idempotent; `--full` re-reads everything.
+
+Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so learn at least that often. A
+SessionEnd hook in `~/.claude/settings.json` does it at the end of every session; `--hook` reads the hook's JSON,
+learns the session that just ended at once, and never fails:
+
+```json
+{"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "timeout": 60,
+  "command": "\"$HOME/bin/sieve\" routes learn --hook >/dev/null 2>&1 || true"}]}]}}
+```
+
+`sieve routes eval` replays the store: for each find, could the finds of *earlier sessions* with matching wordings
+have pointed at the documents it opened but did not show, better than a plain list of the most-opened documents?
+It prints three matchers and a fixed gate (≥ 30 eligible finds, ≥ 10 hits, ≥ 2× the popularity list's hits).
+`sieve routes stats` counts what has been captured. Nothing here changes what `find` shows.
+
+The store is `routes.jsonl` beside the usage log. Config:
+
+```json
+{
+  "routes": true,
+  "routes_store": null,
+  "routes_transcripts": null,
+  "routes_exclude": {"projects": ["*scratch*"], "sessions": [], "text_re": "my-eval-folder|answers\\.json"}
+}
+```
+
+`routes_transcripts` takes globs (default: Claude Code's main and subagent transcripts). `routes_exclude.text_re`
+drops a whole session when it matches a user message or a tool call's input: use it to keep sessions that saw
+evaluation answers out of the evidence. Routes are off when `"usage_log_queries"` is false.
+
 ## Privacy
 
 Nothing leaves your machine. The index (`~/.cache/sieve/index.sqlite`) holds a copy of the text of every
 indexed document, so treat it like the originals; `sieve build --full` rebuilds it. Use `skip` for folders that
 must never be read (keys, private notes). The skill asks Claude to work through subagents on your machine; what
 Claude Code sends to its model is governed by your Claude Code settings, as for any file it reads.
+A wide cast keeps the question and the packets (folder names, titles, short passages) in its run folder under
+`~/.cache/sieve/wide/`. Its subagents read those packets the way Claude reads any file. Delete the folder to
+remove the runs.
+`sieve routes learn` reads your Claude Code transcripts but stores only find wordings, document paths, hashes and
+times; never what you typed. Delete `routes.jsonl` to remove it.
 
 ## How well does it work?
 
