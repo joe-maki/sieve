@@ -6,8 +6,10 @@
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
-  sieve routes learn [--full] [--hook] | stats | eval [--json FILE]
+  sieve routes learn [--full] [--hook] | stats | eval [--json FILE] | misses [--days N]
                                        what each find led to, from Claude Code transcripts (capture only)
+  sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]  /  sieve miss --list
+                                       log a document an answer missed (sieve fills in the session's finds)
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
                                        one level wider for surveys: thread map → shelf → bridge wordings, each
@@ -328,11 +330,21 @@ def main(argv=None):
     sp.add_parser("doctor", help="check the install")
     us = sp.add_parser("usage", help="summarise the local usage log"); us.add_argument("--days", type=int, default=14)
     ro = sp.add_parser("routes", help="what each find led to: learn from transcripts, stats, replay eval")
-    ro.add_argument("action", choices=["learn", "stats", "eval"])
+    ro.add_argument("action", choices=["learn", "stats", "eval", "misses"])
+    ro.add_argument("--days", type=int, default=14, help="misses: look back this many days")
     ro.add_argument("--full", action="store_true", help="learn: re-read every transcript")
     ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code Stop or SessionEnd hook "
                     "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
+    from .misses import CAUSES
+    mi = sp.add_parser("miss", help="log a document an answer missed, for later test cases")
+    mi.add_argument("question", nargs="?", help="the user's question, verbatim")
+    mi.add_argument("--doc", action="append", default=[], help="PATH or PATH:LINE (repeat for several)")
+    mi.add_argument("--why", default="", help="one line: what it held that the answer needed")
+    mi.add_argument("--cause", default="unknown", choices=CAUSES)
+    mi.add_argument("--session", help="the Claude Code session id (default: CLAUDE_CODE_SESSION_ID)")
+    mi.add_argument("--list", action="store_true", help="list the logged misses")
+    mi.add_argument("--days", type=int, help="--list: only the last N days")
     k = sp.add_parser("install-skill", help="install the Claude Code skill")
     k.add_argument("--project", help="install into PROJECT/.claude/skills instead of ~/.claude/skills")
     a = ap.parse_args(argv)
@@ -346,7 +358,12 @@ def main(argv=None):
         if a.action == "learn":
             c, _ = core.connect()                      # docs path/sha/mtime only; learn never writes the index
             return routes.learn(a.full, conn=c)
+        if a.action == "misses":
+            return routes.misses(a.days)
         return routes.stats() if a.action == "stats" else routes.eval_(a.json)
+    if a.cmd == "miss" and a.list:
+        from . import misses
+        return misses.listing(a.days)
     t0 = time.time()
     out = _dispatch(a)
     if a.cmd in ("find", "lineage", "stale", "gaps", "show", "tree", "wide"):
@@ -398,6 +415,12 @@ def _dispatch(a):
         else:
             raise SystemExit('sieve wide: give the question and your wordings (sieve wide "QUESTION" -w "w1" "w2" ...), '
                              "or --next RUN")
+    elif a.cmd == "miss":
+        from . import misses
+        if not (a.question and a.doc):
+            raise SystemExit('sieve miss: give the question and the missed document: '
+                             'sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT]  (or --list)')
+        misses.record(c, a.question, a.doc, a.why, a.cause, a.session)
     elif a.cmd == "lineage":
         cmd_lineage(c, os.path.abspath(os.path.expanduser(a.file)))
     elif a.cmd == "stale":

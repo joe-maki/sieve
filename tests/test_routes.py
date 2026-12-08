@@ -385,6 +385,25 @@ class Routes(unittest.TestCase):
         self.assertEqual(got[routes.tilde(self.D)], (True, "wide"))
         self.assertEqual(got[routes.tilde(self.A)], (True, "find"))
 
+    def test_wide_run_without_a_find_anchors_its_own_record(self):
+        run = routes._run_folder("20261208-1-cd")
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "run.json").write_text(json.dumps({"wordings": ["widget plan", "widget budget"]}))
+        self.tr().user("carry on with the survey").wide("20261208-1-cd", self.wide_result([self.C])) \
+            .read(self.C).read(self.D).save()
+        self.learn()
+        [f] = self.finds()
+        self.assertEqual((f["anchor"], f["wordings"]), ("wide", ["widget plan", "widget budget"]))
+        self.assertEqual((f["shown"], f["shown_src"]), ([], "anchor"))
+        got = {o["doc"]: (o["in_shown"], o["shown_by"]) for o in f["opens"]}
+        self.assertEqual(got, {routes.tilde(self.C): (True, "wide"), routes.tilde(self.D): (False, "")})
+        rows, tot = routes.replay(routes.fold())
+        self.assertEqual(rows, [])                                   # the gate counts finds only
+        said = []
+        routes.misses(days=3650, show=said.append)
+        self.assertIn("wide run, no find in its turn", "\n".join(said))
+        self.assertIn(routes.tilde(self.D), "\n".join(said))
+
     def test_wide_cut_output_uses_result_json_or_is_unknown(self):
         run = Path(self.d) / "wide" / "20261207-2-cd"
         run.mkdir(parents=True)
@@ -440,6 +459,53 @@ class Routes(unittest.TestCase):
         self.assertEqual([f["session"] for f in self.finds()], ["s7"])
         routes.hook_learn(stdin=io.StringIO("not json"), show=said.append)      # never raises
         self.assertIn("hook learn failed", said[-1])
+
+    def test_misses_lists_opened_but_not_shown(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.A).read(self.B).save()
+        self.learn()
+        said = []
+        rows = routes.misses(days=3650, show=said.append)
+        self.assertEqual([[o["doc"] for o in r[2]] for r in rows], [[routes.tilde(self.B)]])
+        self.assertIn("session s1", "\n".join(said))
+
+    # 0.4.2: the cursor lives in an overwritten sidecar, not in the append-only store
+    def events(self, ev):
+        return [e for e in routes.read_store() if e.get("ev") == ev]
+
+    def test_cursor_lives_in_a_sidecar(self):
+        t = self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        self.learn()
+        self.assertEqual(self.events("cursor"), [])
+        cur = routes.read_cursor()
+        self.assertIn(os.path.realpath(t.path), cur["files"])
+        self.assertTrue(cur["new_ts"])
+        size = os.path.getsize(core.CFG.data["routes_store"])
+        t.say("The widget is fast.").save()                        # a turn with no find: the transcript grows
+        self.assertEqual(self.learn(), {"files": 1, "finds": 0, "opens": 0})
+        self.assertEqual(os.path.getsize(core.CFG.data["routes_store"]), size)   # the store doesn't grow
+        after = routes.read_cursor()
+        self.assertNotEqual(after["files"], cur["files"])
+        self.assertEqual(after["new_ts"], cur["new_ts"])          # no new events, so "last new" stays
+        self.assertEqual(self.learn()["files"], 0)                  # and the sidecar is honoured
+
+    def test_legacy_cursor_events_move_to_the_sidecar(self):
+        self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()
+        self.learn()
+        sp, cp = routes.store_path(), routes.cursor_path()
+        files = json.loads(cp.read_text())["files"]
+        cp.unlink()                                                 # a pre-0.4.2 store: cursors inside it
+        with open(sp, "a") as fh:
+            for k in range(3):
+                fh.write(json.dumps({"ev": "cursor", "v": 1, "files": files if k == 2 else {},
+                                     "ts": f"2026-12-08T0{k}:00:00+00:00"}) + "\n")
+        before = routes.fold()
+        said = []
+        got = routes.learn(show=said.append, conn=self.c, settle_s=0)
+        self.assertEqual(got["files"], 0)                           # the latest legacy cursor was honoured
+        self.assertEqual(self.events("cursor"), [])
+        self.assertEqual(routes.read_cursor()["files"], files)
+        self.assertEqual(routes.fold(), before)
+        self.assertTrue(any("moved the cursor" in s for s in said))
 
     def test_a_running_learn_holds_the_lock(self):
         self.tr().user("widget?").find(["widget speed"], [self.A]).read(self.B).save()

@@ -76,8 +76,11 @@ sieve wide "QUESTION" -w "w1" "w2" ...   then   sieve wide --next RUN   (after e
                           threads, and bridge wordings; the skill has a cheap subagent make each choice
 sieve show FILE LINE|#N   the section holding that line, or section N      sieve tree FILE   outline
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
-sieve routes learn [--full] [--hook] | stats | eval [--json FILE]
+sieve routes learn [--full] [--hook] | stats | eval [--json FILE] | misses [--days 14]
                           what each find led to, from Claude Code transcripts (experimental, capture only)
+sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]   /   sieve miss --list [--days N]
+                          log a document an answer missed; sieve adds the session's finds, whether the
+                          document was shown, and where find ranks it now
 sieve init / add-root FOLDER / build [--full] / stats / doctor / install-skill [--project DIR]
 ```
 
@@ -118,13 +121,15 @@ Example result:
   packets, and a cheap model picks from each one (the host agent runs it as a subagent; sieve calls no model).
   First comes a map with one line per unit of work (folder, newest date, document count, titles of its lead
   documents), from which it picks folders and wordings. Then comes the shelf, the documents inside those folders
-  ranked by keyword, from which it picks documents. Last come the best passages found so far, from which it names
+  ranked by keyword, each with a one-line extract of its best-matching section, from which it picks documents. Last come the best passages found so far, from which it names
   "bridge" concepts that probably have documents of their own; sieve searches those and keeps the top 10 new
   documents. Each run is kept in a folder under `~/.cache/sieve/wide/` (question, packets, picks, result), so it
   can be replayed or turned into a test case. On one collection, across 7 survey questions with 40 known answer
   documents, `find`'s fused top 30 held 19. The wide cast brought that to 28 and added about 23 documents per
   question. Dense embeddings tried on the same questions added nothing: the misses were facets nobody had
-  searched for, not synonyms.
+  searched for, not synonyms. Shelf extracts came later: on the same questions, with the map step held fixed, find's top 30 plus
+  the shelf picks held 28 and 29 of the 40 with extracts against 24 and 25 with titles alone (two runs each), at
+  the same number of documents and about a third more subagent tokens.
 
 ## Configuration
 
@@ -150,6 +155,10 @@ Claude Code session id, result count, and for `find` the documents it showed wit
 leaves the machine; `"usage_log": false` turns it off and `"usage_log_queries": false` keeps the counts but drops
 the wordings and the shown documents.
 
+`sieve miss` appends to `misses.jsonl` beside the usage log (`"misses_log"` to move it): the question, the
+documents and your reason, plus the session's find wordings, whether each document was shown, and its rank now.
+Logged misses are the material for testing any change to sieve on cases it actually failed.
+
 `summary_globs` names the documents people read instead of the records (notes, memory files, overviews), for
 `sieve gaps`' summary check. Without it, files named README, INDEX, SUMMARY, HANDOFF, STATUS, ... count.
 
@@ -165,7 +174,8 @@ documents it showed) and per indexed document opened after it in the same turn (
 that showed the document (in its own list or its wide cast), else to the latest find. A document the user's own message names is
 not counted, nor are opens in a session still running (a transcript written in the last 10 minutes waits for a later
 learn). A `sieve wide --next` result widens what the turn's find showed: documents the wide cast listed count as shown,
-so they are never scored as misses. Each open carries the document's hash when it was read and whether the answer
+so they are never scored as misses. A wide run in a turn with no find gets a record of its own (`"anchor": "wide"`,
+with the run's wordings), so the documents opened after it are kept too; the eval leaves these out. Each open carries the document's hash when it was read and whether the answer
 named it. Learning is incremental and idempotent; `--full` re-reads everything.
 
 Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so learn at least that often; the store
@@ -185,9 +195,13 @@ SessionEnd hook covers `/clear` and `/resume`. A learn that finds nothing new ta
 `sieve routes eval` replays the store: for each find, could the finds of *earlier sessions* with matching wordings
 have pointed at the documents it opened but did not show, better than a plain list of the most-opened documents?
 It prints three matchers and a fixed gate (≥ 30 eligible finds, ≥ 10 hits, ≥ 2× the popularity list's hits).
-`sieve routes stats` counts what has been captured. Nothing here changes what `find` shows.
+`sieve routes stats` counts what has been captured. `sieve routes misses` lists the documents opened after a find
+that didn't show them: candidate misses, some reached on purpose another way, the rest worth a `sieve miss`.
+Nothing here changes what `find` shows.
 
-The store is `routes.jsonl` beside the usage log. Config:
+The store is `routes.jsonl` beside the usage log, append-only; where each transcript was read up to is kept in
+`routes.cursor.json` beside it, overwritten on each learn. (Stores from before 0.4.2 carried that position inside
+`routes.jsonl`, one copy per learn; the first learn after upgrading moves it out and shrinks the store.) Config:
 
 ```json
 {
@@ -212,7 +226,8 @@ A wide cast keeps the question and the packets (folder names, titles, short pass
 `~/.cache/sieve/wide/`. Its subagents read those packets the way Claude reads any file. Delete the folder to
 remove the runs.
 `sieve routes learn` reads your Claude Code transcripts but stores only find wordings, document paths, hashes and
-times; never what you typed. Delete `routes.jsonl` to remove it.
+times; never what you typed. Delete `routes.jsonl` and `routes.cursor.json` to remove it. `misses.jsonl` holds
+the questions you log with `sieve miss`; delete it to remove them.
 
 ## How well does it work?
 

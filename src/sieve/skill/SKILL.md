@@ -80,9 +80,8 @@ and when `find` covers some facets but not others. Skip it for lookups.
    it prints (it adds the map and bridge wordings to yours) before answering.
 
 Don't read the map or the packets yourself; they are large and meant for the subagents. If a subagent didn't
-write its picks, `--next` says so: relaunch it once. If you can't launch subagents, skip the wide cast. When the
-user later names a document the answer missed, append its path and why to `RUN/missed.md`: that run becomes a
-test case.
+write its picks, `--next` says so: relaunch it once. If you can't launch subagents, skip the wide cast. A document
+the answer missed after a wide cast is logged like any other miss (below): `sieve miss` attaches the run.
 
 ## Hard rules (all modes)
 
@@ -154,6 +153,20 @@ Say how far each claim you pass on was checked:
 - `contradicted`: a record says something different (both quoted).
 - `needs-computation`: the value could only be confirmed by computing from raw data, which this skill doesn't do.
 - `unchecked`: passed on as the document states it, not checked.
+
+## When an answer missed something: log it
+
+When the user names a document your answer should have used, or you find one yourself after answering, log it
+at once, before going on:
+
+```
+sieve miss "the user's question, verbatim" --doc PATH[:LINE] --why "what it held that the answer needed"
+```
+
+It takes a second. sieve adds this session's finds and wide casts, whether the document was shown, and where
+`find` ranks it now, so you only give what it can't know. Add `--cause` when it's clear (`narrow-search`,
+`stale-doc`, `summary-not-source`, `output-cut`, `no-recency`, `out-of-scope`, `shown-not-read`, `other`).
+Logged misses are the test cases every later change to sieve is measured on; an unlogged miss is lost.
 
 ## Before you answer
 

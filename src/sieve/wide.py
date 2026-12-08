@@ -4,7 +4,8 @@ Code prepares every packet. A cheap model only chooses from what it is shown, in
 the host agent launches. sieve itself never calls a model.
 
   1. map      every thread folder on one line (newest date, doc count, lead titles) → pick threads + wordings
-  2. shelf    the documents inside the picked threads, best keyword match first   → pick documents
+  2. shelf    the documents inside the picked threads, best keyword match first,
+              each with its best-matching section and a short extract           → pick documents
   3. bridges  the best passage of each document found so far                       → name bridge concepts
   then        the bridge wordings are searched and the new documents kept          (sieve-forward)
 
@@ -14,7 +15,8 @@ the host agent launches. sieve itself never calls a model.
 Each run is a folder under <index folder>/wide/ that holds the question, the packets, briefs, picks and the
 result, so a run can be replayed and turned into a test case. Measured on 7 breadth questions with 40 known answer
 documents: find's fused top 30 held 19 of them; map + shelf + bridges brought that to 28, at ~53 documents per
-question in all.
+question in all. Giving each shelf line an extract of the document's best section (not only its title) lifted
+the shelf step from 24–25 to 28–29 of the 40 in two repetitions, at the same number of documents (~+35 % tokens).
 """
 import datetime, json, os, re, secrets, collections, time
 from pathlib import Path
@@ -106,7 +108,7 @@ Write your answer as JSON to {run}/{STEPS[0]} and also return it as your final m
 def brief_shelf(run, question):
     return f"""You help a document search tool pick which documents to open. Besides this brief, read exactly one file and judge from it alone: {run}/shelf.txt (Read it; use allow_large if needed). Do not search, grep, list or open anything else.
 
-The file lists, per project folder ("thread"), its documents: id | path inside the thread | date | title. They are ordered best keyword match first, but keyword match is often wrong; titles and paths are your evidence.
+The file lists, per project folder ("thread"), its documents: id | path inside the thread | date | title. Under a document, an indented line starting with › shows its best-matching passage for the search: the section heading, then a short extract with the matched words in «». Documents with no match have no such line. They are ordered best keyword match first, but keyword match is often wrong; titles, paths and extracts are your evidence (an extract is a small sample, not the whole document).
 
 {_q(question)}
 Pick up to 20 documents most likely to hold the answer. Cover every distinct facet of the question (different levels, kinds, angles), not just the obvious reading. Prefer reports, results, registers and ledgers over plans when both exist, and newer over older for the same thing.
@@ -196,8 +198,9 @@ def shelf(c, run, meta, map_picks):
             (picked.append((t, docs)) if docs else ignored.append(raw))
     # ranked by the agent's wordings plus the map step's (the long verbatim question is left out: slow, and the
     # map wordings already carry its facets)
-    fused = [r[0] for r in core.rank_many(c, meta["wordings"] + map_picks.get("wordings", []))[0]]
-    pos = {p: i for i, p in enumerate(fused)}
+    fused = core.rank_many(c, meta["wordings"] + map_picks.get("wordings", []))[0]
+    pos = {r[0]: i for i, r in enumerate(fused)}
+    best = {r[0]: r[3][0] for r in fused if r[3]}     # each doc's best section, with its FTS5 snippet
     out, idx, n = [], {}, 0
     for t, docs in picked:
         docs = sorted(docs, key=lambda p: pos.get(p, 10 ** 9))
@@ -207,7 +210,11 @@ def shelf(c, run, meta, map_picks):
             n += 1
             idx[f"d{n}"] = p
             mt = os.path.getmtime(p) if os.path.exists(p) else 0
-            out.append(f"d{n} | {p[len(t) + 1:]} | {_date(mt)} | {_title(c, p)}")
+            title = _title(c, p)
+            out.append(f"d{n} | {p[len(t) + 1:]} | {_date(mt)} | {title}")
+            x = _extract(best.get(p), title)
+            if x:
+                out.append(x)
     (run / "shelf.txt").write_text("\n".join(out).lstrip() + "\n")
     (run / "shelf.idx.json").write_text(json.dumps(idx))
     (run / "brief-2-shelf.md").write_text(brief_shelf(run, (run / "question.txt").read_text().strip()))
@@ -215,6 +222,18 @@ def shelf(c, run, meta, map_picks):
           + (f"; not in the map, ignored: {', '.join(ignored)}" if ignored else ""))
     _say_next(run, "brief-2-shelf.md")
     return {"results": n, "step": "shelf", "threads": len(picked)}
+
+
+def _extract(sec, title):
+    """The indented line under a shelf entry: section heading (unless it repeats the title) and snippet."""
+    if not sec:
+        return ""
+    crumb, heading, line, snip, num = sec
+    text = " ".join((snip or "").split())
+    if not text:
+        return ""
+    h = heading if heading and heading not in ("(top)", title) else ""
+    return f"     › {h + ': ' if h else ''}{text}"
 
 
 def _shelf_picks(run, picks):
@@ -292,7 +311,7 @@ def result(c, run, meta, map_picks, shelf_picks, bridge_picks):
     print("\nNext: open the ones that bear on the question, as you would find results (check dates; prefer the newest "
           "source). Before answering, include these wordings in the coverage check:\n"
           "  sieve gaps " + " ".join('"%s"' % w.replace('"', "") for w in W) + " --transcript auto"
-          + f"\nIf the user later names a document this missed, add its path and a line on why to {run}/missed.md.")
+          + "\nIf the user later names a document this missed, log it: sieve miss \"QUESTION\" --doc PATH --why \"...\"")
     rec = {"question": (run / "question.txt").read_text().strip(), "wordings": meta["wordings"],
            "map": map_picks, "shelf": [tilde(p) for p in shelf_docs], "bridges": bridge_picks,
            "forward": [[tilde(p), via[p]] for p in fwd], "base": [tilde(p) for p in base],

@@ -70,6 +70,10 @@ class WideCast(unittest.TestCase):
         idx = json.loads((run / "shelf.idx.json").read_text())
         self.assertIn(self.memo, idx.values())
         self.assertNotIn(self.hb7, idx.values())                  # its thread wasn't picked
+        shelf_txt = (run / "shelf.txt").read_text()
+        self.assertIn("     › ", shelf_txt)                         # matched docs carry an extract line
+        self.assertIn("«", shelf_txt)
+        self.assertIn("extracts are your evidence", (run / "brief-2-shelf.md").read_text())
 
         # shelf picks -> passages; a model's prose around the JSON is tolerated
         d_memo = next(d for d, p in idx.items() if p == self.memo)

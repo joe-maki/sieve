@@ -1,13 +1,16 @@
 """Routes V1: what each `sieve find` led to, learned from Claude Code transcripts, and a replay eval.
 
 Capture only: nothing here changes what `find` shows. `learn` reads transcripts and appends events to an append-only
-store (`routes.jsonl`, beside the usage log); `stats` counts them; `eval` replays them to test whether showing past
+store (`routes.jsonl`, beside the usage log) and keeps its reading position in a sidecar (`routes.cursor.json`); `stats` counts them; `eval` replays them to test whether showing past
 routes would beat both cold find and a plain popularity list. Reads files only: no model, no network.
 
 Store events (one JSON object per line, all carry "v": 1):
   find    a `sieve find` call: session, wordings, the documents it showed (and where that list came from)
   open    the first open of an indexed document after that find, in the same turn, before the next find
-  cursor  (size, mtime) per transcript at the end of a learn; the latest one is authoritative
+
+The cursor, (size, mtime) per transcript at the end of a learn, is overwritten in the sidecar. Stores written before
+0.4.2 carried it as "cursor" events (~140 KB each, one per learn); the first learn after that moves the latest one to
+the sidecar and drops them from the store.
 """
 import datetime, fnmatch, glob, hashlib, json, math, os, re, shlex, sqlite3, sys
 from collections import Counter, defaultdict
@@ -47,6 +50,54 @@ STOP = set("a an and are as at be but by can do does for from has have how i in 
 def store_path():
     v = core.CFG.data.get("routes_store")
     return Path(os.path.expanduser(v)) if v else core.DEFAULT_INDEX.parent / "routes.jsonl"
+
+
+def cursor_path(sp=None):
+    sp = sp or store_path()
+    return sp.with_name(sp.stem + ".cursor.json")
+
+
+def read_cursor(sp=None, events=None):
+    """{"files": {transcript: [size, mtime]}, "ts": last write, "new_ts": last learn that stored events}.
+    From the sidecar; for a store written before 0.4.2, from its latest cursor event."""
+    cp = cursor_path(sp)
+    try:
+        d = json.loads(cp.read_text())
+        if isinstance(d, dict) and isinstance(d.get("files"), dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    events = read_store(sp) if events is None else events
+    e = next((e for e in reversed(events) if e.get("ev") == "cursor"), None)
+    return {"files": e["files"], "ts": e.get("ts"), "new_ts": e.get("ts")} if e else {"files": {}}
+
+
+def _atomic_write(path, text):
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _drop_legacy_cursors(sp):
+    """Rewrite a pre-0.4.2 store without its cursor events (the sidecar holds the latest). Returns bytes saved."""
+    if not sp.exists():
+        return 0
+    before = sp.stat().st_size
+    keep = []
+    with open(sp, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                keep.append(line)              # not ours to judge: keep it as it was
+                continue
+            if not (isinstance(e, dict) and e.get("ev") == "cursor"):
+                keep.append(line)
+    _atomic_write(sp, "".join(keep))
+    return before - sp.stat().st_size
 
 
 def transcript_files():
@@ -128,6 +179,20 @@ def wide_run(tokens):
             run = rest[k + 1] if k + 1 < len(rest) else ""
             return "" if "$" in run or run.startswith(("|", ">")) else run
     return None
+
+
+def _run_folder(run):
+    from .wide import runs_dir
+    p = Path(os.path.expanduser(run)) if run else None
+    return (runs_dir() / run) if p and not p.is_absolute() else p
+
+
+def run_wordings(run):
+    """The find wordings a wide run was started with (its run.json), or [] when the run can't be read."""
+    try:
+        return list(json.loads((_run_folder(run) / "run.json").read_text()).get("wordings") or [])
+    except (OSError, ValueError, TypeError):
+        return []
 
 
 def _doc_tokens(rest, exts):
@@ -265,11 +330,16 @@ def read_transcript(path, docs, taint=None):
                         pending.setdefault(b.get("id"), []).append(f)
                         continue
                     f = turn["cur"]
-                    if kind == "wide":                 # widens what the turn's find showed (no find: no route)
-                        if f:
-                            w = {"run": val, "ts": ts}
-                            f["wide"].append(w)
-                            pending.setdefault(b.get("id"), []).append(w)
+                    if kind == "wide":                 # widens what the turn's find showed
+                        if not f:                      # no find this turn: the run anchors its own record
+                            f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": run_wordings(val),
+                                 "subagent": sub, "transcript": "/".join(Path(path).parts[-4 if sub else -2:]),
+                                 "opens": [], "wide": [], "_seen": set(), "_turn": turn["n"], "anchor": "wide"}
+                            turn["finds"].append(f)
+                            turn["cur"] = f
+                        w = {"run": val, "ts": ts}
+                        f["wide"].append(w)
+                        pending.setdefault(b.get("id"), []).append(w)
                         continue
                     if not f or val not in docs or val in f["_seen"]:
                         continue
@@ -339,10 +409,7 @@ def wide_shown(w):
         return list(dict.fromkeys(docs)), "transcript"
     if not cut:
         return None                            # a packet step: the documents went to the subagent, not the agent
-    from .wide import runs_dir
-    run = Path(os.path.expanduser(w["run"])) if w["run"] else None
-    if run and not run.is_absolute():
-        run = runs_dir() / run
+    run = _run_folder(w["run"])
     try:
         rec = json.loads((run / "result.json").read_text()) if run else None
     except (OSError, ValueError):
@@ -464,10 +531,12 @@ def learn(full=False, show=print, conn=None, ended=(), settle_s=SETTLE_S):
 
 
 def _learn(full, show, conn, ended, settle_s, done, sp):
-    events = read_store()
+    events = read_store(sp)
     have_f = {e["id"] for e in events if e.get("ev") == "find"}
     have_o = {(e["find"], e["doc"]) for e in events if e.get("ev") == "open"}
-    cursor = next((e["files"] for e in reversed(events) if e.get("ev") == "cursor"), {})
+    cur = read_cursor(sp, events)
+    cursor = cur["files"]
+    legacy = any(e.get("ev") == "cursor" for e in events)
     files = transcript_files()
     live = os.environ.get("CLAUDE_CODE_SESSION_ID")
     projects, sessions, taint = _exclusions()
@@ -515,7 +584,8 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
         if where(p)[1] in tainted:
             continue
         for f in fs:
-            f["_shown"], f["_src"] = shown_for(f, usage_rows)
+            # a wide-anchored record showed nothing of its own: everything it showed came from its casts
+            f["_shown"], f["_src"] = ([], "anchor") if f.get("anchor") else shown_for(f, usage_rows)
             f["_waves"] = [wide_shown(w) for w in f["wide"]]  # None for wide calls that showed no documents
         attribute(fs)
         for f in fs:
@@ -527,7 +597,8 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
                 new.append({"ev": "find", "v": V, "id": fid, "session": f["session"], "turn_ts": f.get("turn_ts"),
                             "call_ts": f["call_ts"], "wordings": f["wordings"], "shown": shown, "shown_src": src,
                             "wide": [{"shown": x[0], "src": x[1], "ts": w["ts"]} for w, x in zip(f["wide"], waves) if x],
-                            "subagent": f["subagent"], "transcript": f["transcript"]})
+                            "subagent": f["subagent"], "transcript": f["transcript"],
+                            **({"anchor": f["anchor"]} if f.get("anchor") else {})})
             for o in f["opens"]:
                 if (fid, o["doc"]) in have_o:
                     continue
@@ -541,12 +612,17 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
     for p in todo:
         if p not in failed:
             files_out[p] = stat[p]
-    if new or files_out != cursor:     # the cursor holds every transcript (~150 B each): write it only on change
-        new.append({"ev": "cursor", "v": V, "files": files_out,
-                    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")})
-    with open(sp, "a") as fh:
-        for e in new:
-            fh.write(json.dumps(e) + "\n")
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    if new:                            # events first, cursor second: a crash between re-reads, and ids dedupe
+        with open(sp, "a") as fh:
+            for e in new:
+                fh.write(json.dumps(e) + "\n")
+    if new or files_out != cursor or legacy:
+        _atomic_write(cursor_path(sp), json.dumps({"v": V, "files": files_out, "ts": now_iso,
+                                                   "new_ts": now_iso if new else cur.get("new_ts")}))
+    if legacy:
+        saved = _drop_legacy_cursors(sp)
+        show(f"routes: moved the cursor to {cursor_path(sp)}; store {saved // 1024} KB smaller")
     show(f"routes: read {done['files']} transcripts ({len(stat) - len(todo) - skipped} unchanged, {skipped} excluded"
          f" or still running"
          f"{f', {len(tainted)} sessions excluded by text_re' if tainted else ''}"
@@ -602,7 +678,9 @@ def gate_line(eligible, hits, pop):
 
 
 def replay(finds):
-    """Per-find rows and per-matcher totals. M2 (fts-idf) is the gate variant; M1 and M3 are information."""
+    """Per-find rows and per-matcher totals. M2 (fts-idf) is the gate variant; M1 and M3 are information.
+    Wide-anchored records (a wide run with no find in its turn) are left out: the gate counts finds."""
+    finds = {i: f for i, f in finds.items() if not f.get("anchor")}
     when = {i: utc(f.get("call_ts")) for i, f in finds.items()}
     order = sorted((f for i, f in finds.items() if when[i]), key=lambda f: (when[f["id"]], f["id"]))
     db = sqlite3.connect(":memory:")
@@ -686,6 +764,33 @@ def eval_(json_out=None, show=print):
     return tot
 
 
+def misses(days=14, show=print):
+    """Candidate misses: documents an agent opened after a find that didn't show them (nor a wide cast after it).
+    Some were reached another way on purpose (a memory pointer, a path the user gave); the rest are misses worth
+    logging with `sieve miss`."""
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    rows = []
+    for f in fold().values():
+        t = utc(f.get("call_ts"))
+        if not t or t < since:
+            continue
+        opened = [o for o in f["opens"] if o.get("in_shown") is False]
+        if opened:
+            rows.append((t, f, opened))
+    if not rows:
+        show(f"routes: no opened-but-not-shown documents in the last {days} days (run `sieve routes learn` first?)")
+        return
+    n = sum(len(o) for _, _, o in rows)
+    show(f"{n} documents opened after a find that didn't show them, in {len(rows)} finds (last {days} days), newest first:")
+    for t, f, opened in sorted(rows, key=lambda r: r[0], reverse=True):
+        what = "wide run, no find in its turn; its wordings" if f.get("anchor") else "find"
+        show(f"\n{t.strftime('%Y-%m-%d %H:%M')} UTC  session {f['session']}\n  {what}: " + "; ".join(f["wordings"])[:140])
+        for o in opened:
+            show(f"  {o['doc']}{'  (cited in the answer)' if o.get('cited') else ''}")
+    show("\nThe ones the answer needed: log with  sieve miss \"QUESTION\" --doc PATH --why \"...\" --session SESSION")
+    return rows
+
+
 def stats(show=print):
     p = store_path()
     events = read_store()
@@ -697,15 +802,17 @@ def stats(show=print):
     states = Counter(("shown by wide" if o.get("shown_by") == "wide" else "shown") if o.get("in_shown") else "not shown" if o.get("in_shown") is False else "unknown"
                      for o in opens)
     days = sorted(f["call_ts"][:10] for f in finds.values() if f.get("call_ts"))
-    cur = next((e for e in reversed(events) if e.get("ev") == "cursor"), None)
+    cur = read_cursor(p, events)
     _, tot = replay(finds)
     show(f"routes store {p} ({p.stat().st_size / 1024:.0f} KB)")
     show(f"  finds: {len(finds)} · with ≥1 open: {sum(bool(f['opens']) for f in finds.values())}"
-         f" · widened by a wide cast: {sum(bool(f.get('wide')) for f in finds.values())}"
+         f" · widened by a wide cast: {sum(bool(f.get('wide')) and not f.get('anchor') for f in finds.values())}"
+         f" · wide runs with no find in their turn: {sum(bool(f.get('anchor')) for f in finds.values())}"
          f" · shown list unknown: {sum(f.get('shown_src') == 'none' for f in finds.values())}")
     show(f"  opens: {len(opens)} (shown {states['shown']} · shown by wide {states['shown by wide']} · not shown {states['not shown']} · unknown "
          f"{states['unknown']}) · cited in the answer: "
          f"{(sum(bool(o.get('cited')) for o in opens) / len(opens) * 100) if opens else 0:.0f} %")
     show(f"  sessions: {len({f['session'] for f in finds.values()})}"
          f"{f' · {days[0]} to {days[-1]}' if days else ''}")
-    show(f"  last learn that found changes: {cur['ts'] if cur else 'never'} · eval-ready: {tot['fts-idf']['eligible']}/{GATE['eligible']}")
+    show(f"  last learn: {cur.get('ts') or 'never'} · last new finds or opens: {cur.get('new_ts') or 'never'}"
+         f" · eval-ready: {tot['fts-idf']['eligible']}/{GATE['eligible']}")
