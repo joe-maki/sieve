@@ -1,5 +1,5 @@
 """`sieve cartographer …` subcommands: build, units, hop, hubs, tools, report, export (learn lives in runs.py)."""
-import os
+import os, re
 
 from . import store as S
 
@@ -162,28 +162,43 @@ def cmd_hop(g, arg, n=15, fine=False):
             print(f"  {CMD} hop {v.s(q)!r}   # {v.u[q]['hub_role']}, {v.u[q]['degree']} neighbours")
 
 
-def cmd_related(conn, g, wordings, n=15):
-    """Documents in other projects linked to where find's top 15 sit: one per neighbouring unit."""
+def related_rows(v, rows):
+    """The text of related's rows, as the caller sees them: the unit, the document to open with its own title, and
+    the quoted lines where the link is made."""
     from . import related as R
-    v = View(g)
-    seed_docs, seeds, rows = R.related(conn, g, wordings, n=n)
-    if not seed_docs:
-        print("related: find returned nothing for these wordings")
-        return
-    print("find's top 15 sit in: " + " · ".join(f"{v.s(t)} ({k})" for t, k in seeds.most_common()))
-    if not rows:
-        print("  no links out of these units (only the folder tree places them)")
-        return
-    print(f"\nLinked elsewhere, strongest link first (→ they cite it · ← it cites them):")
+    out = []
     for r in rows:
         dirs = "↔" if len(r["dirs"]) == 2 else next(iter(r["dirs"]))
-        how = f"matches your words, find rank {r['rank']}" if r["rank"] else "its summary document"
-        print(f"  {dirs} {r['score']:5.1f}  {v.s(r['unit'])}  ({v.tag(r['unit'])})")
-        print(f"           {v.s(r['doc'])}  — {how}")
-        if r["evidence"]:
-            d, line = r["evidence"][0]
-            print(f"           link e.g. {v.s(d)}:{line}")
-    print(f"\nFor one of these: {CMD} hop UNIT (its own neighbours) · sieve lineage FILE (what cites it)")
+        how = f"find rank {r['rank']}" if r["rank"] else "its summary document"
+        out.append(f"  {dirs} {r['score']:5.1f}  {v.s(r['unit'])}  ({v.tag(r['unit'])})"
+                   + (f" · newest link {_day(r['last'])}" if r.get("last") else ""))
+        t = R.title(r["doc"])
+        out.append(f"       open: {v.s(r['doc'])}" + (f"  “{t}”" if t else "") + f"  ({how})")
+        for d, line, q in r["links"]:
+            out.append(f"       link: {v.s(d)}:{line}  “{q}”")
+    return out
+
+
+def cmd_related(conn, g, wordings, n=15, start=None, direction=None):
+    """Documents in other projects linked to where find's top 15 sit (or to units the caller names)."""
+    from . import related as R
+    v = View(g)
+    starts = [v.resolve(s) for s in start] if start else None
+    seed_docs, seeds, rows = R.related(conn, g, wordings, n=n, start=starts, direction=direction)
+    if not seeds:
+        print("related: find returned nothing for these wordings")
+        return
+    src = "start" if starts else "find's top 15 sit in"
+    print(f"{src}: " + " · ".join(f"{v.s(t)} ({k})" for t, k in seeds.most_common()))
+    if not rows:
+        print("  no links " + {"users": "into", "sources": "out of"}.get(direction, "in or out of") +
+              " these units (only the folder tree places them)")
+        return
+    print("\nLinked elsewhere, strongest link first (→ they cite it · ← it cites them). Each row: the unit, the"
+          "\ndocument to open (its own title), and the line where the link is made. Open only rows whose link fits.")
+    print("\n".join(related_rows(v, rows)))
+    print(f"\nSteer: --from UNIT (start from a unit you choose) · --users (who cites or uses it) · --sources (what it"
+          f"\nbuilt on). For one row: {CMD} hop UNIT · sieve lineage FILE")
 
 
 def cmd_hubs(g, n=20):

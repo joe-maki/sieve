@@ -34,7 +34,7 @@ well and silently drops the rest. A facet nobody wrote a wording for can't be fo
 | **Before starting work**: "has this been done", planning | `find` with words for the work and for its result | the prior work found, or a stated miss |
 | **Survey**: "what do we know", "lay of the land", inventory, "pull together everything on X" | `find` once per facet (or one call with a wording per facet), then a **wide cast** (below), `lineage` on hubs, then read | which threads were read and which weren't |
 | **Audit**: "is X still true", "is this doc current" | `sieve stale` and `sieve lineage` on the document(s) | each claim set against what the disk and newer documents show |
-| **Usage or lineage**: "who else used / built on X", "what came before this", "what grew out of it" | `find`, then `sieve carto related` with the same wordings (adds other projects' documents; skim it) | the other projects found, each with the document that shows how it links, or a stated miss |
+| **Usage or lineage**: "who else used / built on X", "what came before this", "what grew out of it" | `find`, then `sieve carto related` (see "Related work in other projects") | the other projects found, each with the document that shows how it links, or a stated miss |
 
 **Dating a topic.** The newest document that *mentions* a topic is not the last activity *on* it: a plan can be
 quoted in a later survey while the plan's own folder hasn't changed in weeks. Date the topic by its own folder:
@@ -137,11 +137,26 @@ sieve gaps "w1" "w2" ... --transcript auto   # what matched but you never read; 
 sieve carto related "w1" "w2" ...   # documents in OTHER projects linked to where find's top 15 sit
 ```
 
-`related` answers what words can't: the projects that use, cite or grew out of the thing find found, even when
-they don't share its words. It is an addition to `find`, never a replacement: measured, it adds about 2–4 useful
-documents that find's top 30 missed (more on usage and lineage questions), and about 1 row in 5 is useful, so
-skim it and open only the rows whose link fits the question. It reads the graph built by `sieve carto build`
-(rerun that if the graph is old).
+## Related work in other projects
+
+`sieve carto related` lists documents in **other** projects linked to a starting point: who used, cited or built
+on it, and what it built on. It finds what words can't (the answer shares no words with the search) and is an
+addition to `find`, never a replacement. Each row shows the linked unit, the document to open (with its own title)
+and the quoted lines where the link is made.
+
+| The question | Run |
+|---|---|
+| names the thing: "who else used X", "what uses X" | `sieve carto related --from X --users "X" "other wording"` |
+| "what did X build on", "what came before X" | `sieve carto related --from X --sources "X" …` |
+| "what grew out of X" (lineage, both ways) | `sieve carto related --from X "X" …` (both directions; `→` X cites it, `←` it cites X) |
+| no clear starting unit | `sieve carto related "wording" "wording"` (starts from find's top 15) |
+
+`X` is a unit: a path, or a unique part of one (`sieve carto units` lists them). The wordings then only choose
+each row's document. **Read the rows, then open only those whose quoted link fits the question**: measured, about
+1 row in 5 is useful, and choosing by the quoted lines opens about 4 of 15 rows and gets about three quarters of
+the useful ones. Rows whose link is only a path, a log line or a dependency pin are usually not worth opening.
+On a plain topic question skip it: `find` alone usually suffices. It reads the graph built by
+`sieve carto build` (rerun that if the graph is old).
 
 Each result carries a tag such as `near-data · data: 2 cited, 51 beside · cited by 4`:
 - `near-data`: cites data files or sits in a folder holding them. A place to verify, not proof of correctness.

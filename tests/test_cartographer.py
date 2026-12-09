@@ -317,6 +317,17 @@ class Workspace(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             TC.cmd_related(self.c, self.db, ["Builds"])
         self.assertIn("alpha-one/REPORT.md", out.getvalue())
+        self.assertIn("“Alpha one”", out.getvalue())                     # the document's own title
+        # steered: start from alpha-one, keep only who cites it; the quoted line is the citing sentence
+        _, seeds, rows = RL.related(self.c, self.db, [], start=[one], direction="users")
+        self.assertEqual(list(seeds), [one])
+        by_unit = {r["unit"]: r for r in rows}
+        self.assertEqual(set(by_unit), {two, os.path.join(self.ws, "app")})   # both cite alpha-one
+        self.assertTrue(all(r["dirs"] == {"←"} for r in rows))
+        self.assertIn("Builds on", by_unit[two]["links"][0][2])
+        src = RL.related(self.c, self.db, [], start=[one], direction="sources")[2]          # what alpha-one cites
+        self.assertEqual([(r["unit"], r["dirs"]) for r in src], [(os.path.join(self.ws, "app"), {"→"})])
+        self.assertIn("run", src[0]["links"][0][2])
 
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)

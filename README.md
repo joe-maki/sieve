@@ -87,7 +87,7 @@ sieve miss --list [--days N]
 sieve cartographer build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
 sieve cartographer export --graphml FILE [--level top|unit|all]        (`sieve carto` for short)
 sieve cartographer tools [UNIT|WORDS] [--sort cited|runs|recent] | learn [--full]
-sieve cartographer related "wording" ["other wording" ...] [-n 15]
+sieve cartographer related ["wording" ...] [--from UNIT ...] [--users | --sources] [-n 15]
                           a graph of the projects, studies, components, notes and tools under the roots:
                           what each folder is, what links to what, hubs and bridges, which scripts are
                           shared tools and how often they run; related: documents in other projects
@@ -305,7 +305,14 @@ A child of a data folder is a resource unless it shows project evidence of its o
 **Related.** `sieve carto related` runs `find` on the wordings, takes the units its top 15 results sit in, and
 walks to their strongest neighbours in the project-level graph (broadcasters and hidden folders left out). For
 each neighbour it shows one document (its best match for the words, else its summary document: README,
-HANDOFF, SYNTHESIS, REPORT, PLAN … at the shallowest level) and a link that connects it. It is meant for "who
+HANDOFF, SYNTHESIS, REPORT, PLAN … at the shallowest level) with its own title, and the two link lines that say
+most about the link (quoted from the link table: lines using the search's words first, then lines with prose rather
+than bare paths). The rows are built for a reader that chooses, usually the calling model: the quoted line tells a
+real use ("built on X's packer") from a passing mention without opening anything.
+
+The caller can steer. `--from UNIT` starts from a unit it names instead of find's top results (the wordings then
+only choose each row's document); `--users` keeps the units that cite the start (who used or built on it),
+`--sources` the units it cites (what it built on). It is meant for "who
 else used or built on X" and "what came before this", whose answers sit in other projects that link to X and
 often don't share the search's words.
 
@@ -314,6 +321,10 @@ with planted controls: `related` adds about 2.6 useful documents per question th
 (3.8 on usage and lineage questions, 1.4 on topic questions), against about 0.5 from random folders in the same
 area. About 1 row in 5 is useful. It does not beat reading find's next 15 results on average; it finds different
 things. Use it after find, not instead of it.
+
+Reading the rows pays: shown the same 150 rows, a model choosing which to open picked about 4 per question and
+got 75 % of the useful ones at 56 % precision with the quoted lines (Opus; Sonnet 62 % at 50 %), against 66 % at
+47 % (Sonnet 59 % at 40 %) with path-only rows.
 
 **Tools.** A script (a `.sh`, or a `.py` with a shebang or a `__main__` block) becomes its own `tool` node, under
 the unit that holds it, when any of these holds:

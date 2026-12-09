@@ -12,7 +12,7 @@
                                        log a document an answer missed (sieve fills in the session's finds)
   sieve cartographer build | units [PATH] [--depth N] | hop NODE [-n N] [--fine] | hubs | report | export --graphml F
                     | tools [PATH|WORDS] [--sort cited|runs|recent] | learn [--full]
-                    | related "wording" ["other wording" ...] [-n 15]
+                    | related ["wording" ...] [--from UNIT ...] [--users | --sources] [-n 15]
                                        a graph of projects, studies, components, notes and tools: hubs, bridges,
                                        neighbours; related = documents in other projects linked to where find's
                                        answers sit (who else used X, what came before); learn records script runs
@@ -432,6 +432,13 @@ def main(argv=None):
     te.add_argument("-n", type=int, default=15, help="how many rows")
     te.add_argument("--depth", type=int, default=2, help="units: levels to show")
     te.add_argument("--fine", action="store_true", help="hop: unit-level edges instead of project level")
+    te.add_argument("--from", dest="start", action="append", help="related: start from this unit (repeatable) "
+                    "instead of find's top results; the wordings then only pick each neighbour's document")
+    dg = te.add_mutually_exclusive_group()
+    dg.add_argument("--users", dest="direction", action="store_const", const="users",
+                    help="related: only units that cite the start (who used or built on it)")
+    dg.add_argument("--sources", dest="direction", action="store_const", const="sources",
+                    help="related: only units the start cites (what it built on)")
     te.add_argument("--graphml", help="export: write GraphML here (the canonical file is already JSON Graph Format)")
     te.add_argument("--level", choices=["top", "unit", "all"], default="top", help="export: which nodes and edges")
     from .misses import CAUSES
@@ -475,10 +482,11 @@ def main(argv=None):
             return 0
         g = TS.load()
         if a.action == "related":
-            if not a.target:
-                raise SystemExit('cartographer related: give one or more wordings, e.g. "shared-lib" "shared lib used by"')
+            if not a.target and not a.start:
+                raise SystemExit('cartographer related: give wordings, e.g. "shared-lib" "shared lib used by", '
+                                 'or --from UNIT')
             c, _ = core.connect()
-            return TC.cmd_related(c, g, a.target, a.n)
+            return TC.cmd_related(c, g, a.target, a.n, a.start, a.direction)
         a.target = " ".join(a.target) if a.target else None
         if a.action == "tools":
             return TC.cmd_tools(g, a.target, a.n if a.n != 15 else 40, a.sort)
