@@ -5,8 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from sieve import core  # noqa: E402
-from sieve.cartographer import commands as TC, export as X, graph as G, runs as R, store as TS, tools as T, \
-    units as U  # noqa: E402
+from sieve.cartographer import commands as TC, export as X, graph as G, judge as JD, runs as R, store as TS, \
+    tools as T, units as U  # noqa: E402
 
 
 def write(root, rel, text):
@@ -53,6 +53,8 @@ class Workspace(unittest.TestCase):
         write(ws, "lab/2026-01-04-gamma/map.txt", f"# {core.GENERATED_MARK} (thread map)\n"
                                                   "../2026-01-03-beta/REPORT.md ../../lib/README.md\n")
         write(ws, "scratch/README.md", "# scratch\n../lab/2026-01-03-beta/REPORT.md\n")
+        for i in range(25):                                   # a folder of records: data, by census
+            write(ws, f"app/samples/s{i}.jsonl", "{}\n")
         # scripts: cited elsewhere (run_eval), imported across units (shared), copied (gamma's copy), an entry
         # point (lib's cli), a tool folder's wrapper (bin/mytool); lonely.py qualifies by nothing
         run_eval = '"""Run the eval over every case."""\nimport sys\n' + "# padding\n" * 30 + \
@@ -261,6 +263,18 @@ class Workspace(unittest.TestCase):
         self.assertIn("Run the eval over every case.", out)
         self.assertIn("tool because:", out)
         self.assertIn("Tools (", out)
+
+    def test_judge_kinds_and_relations(self):
+        ev = JD.Evidence(self.db, self.c)
+        k = lambda rel: JD.kind(ev, os.path.join(self.ws, rel))[0]
+        self.assertEqual([k("app"), k("vendor"), k("app/samples"), k("out")], ["P", "V", "D", "J"])
+        self.assertEqual(k("app/docs"), "C")                                 # one doc, nothing else: a part
+        rel = lambda a, b: JD.relation(ev, os.path.join(self.ws, a), os.path.join(self.ws, b))
+        self.assertEqual(rel("lab/2026-01-01-alpha-one", "lab/2026-01-02-alpha-two")[0], "S")   # same head word
+        ans, margin, why = rel("lab/2026-01-03-beta", "app")
+        self.assertEqual(ans, "U")
+        self.assertTrue(any("cosine" in w for w in why))                    # every call shows its evidence
+        self.assertEqual(JD.head("/x/2026-01-05-index-scan"), "index")
 
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)
