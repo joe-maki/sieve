@@ -276,6 +276,20 @@ class Workspace(unittest.TestCase):
         self.assertTrue(any("cosine" in w for w in why))                    # every call shows its evidence
         self.assertEqual(JD.head("/x/2026-01-05-index-scan"), "index")
 
+    def test_judge_roles(self):
+        ev = JD.Evidence(self.db, self.c)
+        r = lambda rel: JD.role(ev, os.path.join(self.ws, rel))[0]
+        self.assertEqual([r("app"), r("vendor"), r("app/samples"), r("out")], ["unit", "resource", "resource", "part"])
+        self.assertEqual([r("app/docs"), r("app/packages/core"), r("lab/2026-01-01-alpha-one")],
+                         ["part", "part", "unit"])
+        with tempfile.TemporaryDirectory() as d:                 # conventions, read from disk alone
+            for rel in ("specs/feature-x/PLAN.md", "specs/feature-x/tasks/01.md", "archive/2025/notes.md",
+                        "node_modules/x/index.js"):
+                write(d, rel, "x\n")
+            rr = lambda rel: JD.role(ev, os.path.join(d, rel))[0]
+            self.assertEqual([rr("specs/feature-x"), rr("specs/feature-x/tasks"), rr("archive/2025"),
+                              rr("node_modules")], ["unit", "part", "resource", "hidden"])
+
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)
         self.assertEqual(v.resolve("lab"), os.path.join(self.ws, "lab"))

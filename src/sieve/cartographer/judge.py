@@ -279,6 +279,101 @@ def kind(ev, path):
     return ("S" if s >= T["sub_s"] else "C"), margin, [f"sub-project score {s} (S at {T['sub_s']})"] + why
 
 
+# ---- roles: what the map does with a folder (W1 follow-up, 2026-12-08) ----
+# unit: own node (projects, sub-projects, studies, specs) · part: folds into its parent (code, docs, task folders,
+# run outputs) · resource: own node marked as data (corpora, archives, kept third-party code) · hidden: ignored.
+# The P/S/C/D/V/J letters asked what a folder *is*; the map only needs what to *do* with it.
+HIDE = {"venv", ".venv", "env", "node_modules", "__pycache__", "build", "dist", "cache", ".cache", "tmp", "temp",
+        "scratch", "target", "coverage", ".next", "site-packages", "bak", "backup", "old", "trash"}
+OUTPUT = {"out", "output", "outputs", "logs", "log", "runs", "results", "batches", "run-outcomes"}
+SPEC_DIRS = {"specs", "spec"}
+TASK_DIRS = {"tasks"}
+ARCHIVE_DIRS = {"archive", "archives", "attic"}
+
+
+def _children(ev, path):
+    kids = getattr(ev, "_kids", None)
+    if kids is None:
+        kids = ev._kids = collections.defaultdict(list)
+        for p, r in ev.n.items():
+            if r.get("parent") and r.get("kind") not in ("note", "tool"):
+                kids[r["parent"]].append(p)
+    return kids.get(path, [])
+
+
+def role(ev, path):
+    cache = getattr(ev, "_roles", None)
+    if cache is None:
+        cache = ev._roles = {}
+    if path not in cache:
+        cache[path] = None                        # a cycle guard; the unit tree has none
+        cache[path] = _role(ev, path)
+    return cache[path] or ("part", 0, ["(cycle)"])
+
+
+def _role(ev, path):
+    """(role, margin, evidence list): unit / part / resource / hidden. margin 0 = a coin flip; ≥ 1 = clear.
+
+    Order: names that say build/env/output; own markers; data by file census; conventions (specs, task
+    folders); studies; then the folders the first wave called projects only because they sit in a container,
+    which need evidence of their own to be units (a data root's children are resources unless they show it)."""
+    r = ev.n.get(path)
+    k = r["kind"] if r else None
+    why0 = (r or {}).get("why") or ""
+    base = os.path.basename(path).lower()
+    owner = (r or {}).get("parent") or os.path.dirname(path)      # the unit it sits in
+    dbase = os.path.basename(os.path.dirname(path)).lower()       # the folder it sits in
+    in_unit = bool(owner) and (ev.n.get(owner, {}).get("kind") in ("repo", "project", "package", "study",
+                                                                   "component")) \
+        and not (ev.n.get(owner, {}).get("why") or "").startswith("child of a")
+    if base in HIDE:
+        return "hidden", 2, [f"folder name {base!r} is build, environment or scratch"]
+    if base in OUTPUT or base.endswith(".d"):
+        return "part", 2, [f"folder name {base!r} is run output: part of {os.path.basename(owner)}"]
+    if k == "vendored":
+        return "resource", 1, [r["why"] + ": someone else's code, kept"]
+    if base in ARCHIVE_DIRS or dbase in ARCHIVE_DIRS:
+        return "resource", 1, [f"archived material ({base if base in ARCHIVE_DIRS else dbase}/)"]
+    if k in ("repo", "project") and not why0.startswith("child of a"):
+        return "unit", 2, [why0]
+    doc, code, other = Evidence.census(path)
+    total = doc + code + other
+    data_heavy = bool(total) and other >= T["data_min"] and other / total >= T["data_share"]
+    ext = (r or {}).get("ext_in") or 0
+    if data_heavy or k == "data":
+        # tried and dropped 12-08: "data nobody cites, inside a project = its output" swept up whole corpora
+        # (documents cite the corpus root, not each subfolder)
+        reason = f"{other} of {total} files are neither prose nor code" if data_heavy else why0
+        share = other / total if total else 1.0
+        return "resource", 2 if share >= 0.95 else 1 if share >= T["data_share"] + 0.05 else 0, [reason]
+    if base in TASK_DIRS:
+        return "part", 1, [f"a {base}/ folder belongs to {os.path.basename(os.path.dirname(path))}"]
+    if dbase in SPEC_DIRS:
+        return "unit", 1, [f"a spec in {dbase}/"]
+    if k == "study":
+        return "unit", 2, [why0]
+    s, why = subproject_score(ev, path)
+    if why0.startswith("child of a") or k in ("container", "log", "notes"):
+        if s >= T["sub_s"]:
+            return "unit", 1 if s >= T["sub_s"] + 1 else 0, [f"project evidence {s}"] + why
+        kids = _children(ev, path)
+        kinds = collections.Counter(ev.n[c].get("kind") for c in kids)
+        if kids and kinds["vendored"] + kinds["data"] == len(kids):
+            return "resource", 1, [f"holds only third-party code or data ({dict(kinds)})"] + why
+        if kids:
+            return "unit", 0, [f"groups {len(kids)} units of its own"] + why
+        if total and other / total >= 0.5:
+            return "resource", 0 if other / total < 0.65 else 1, \
+                [f"{other} of {total} files are data; no project evidence (score {s})"]
+        return "part", 0, [f"no project evidence (score {s}) and not mostly data: part of "
+                           f"{os.path.basename(owner)}"]
+    if total == 0 or (not (r or {}).get("docs") and code == 0 and not (r or {}).get("ext_in")):
+        return "part", 1, [f"nothing indexed, no code, no citers ({total} files)"]
+    margin = abs(s - T["sub_s"] + 0.5) - 0.5
+    margin = 0 if margin < T["sub_band"] else (1 if margin < T["sub_band"] + 1 else 2)
+    return ("unit" if s >= T["sub_s"] else "part"), margin, [f"sub-project score {s} (unit at {T['sub_s']})"] + why
+
+
 def relation(ev, a, b):
     """(answer, margin, evidence list) for two units."""
     pair = frozenset((a, b))
