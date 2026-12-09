@@ -642,6 +642,13 @@ def hook_learn(stdin=None, show=print):
         learn(show=show, conn=core.connect()[0], ended=[sid] if sid else [])
     except (Exception, SystemExit) as e:
         show(f"routes: hook learn failed ({e}); the next learn catches up")
+    try:                                   # cartographer's script runs ride on the same hook
+        from .cartographer import runs
+        got = runs.learn(show=lambda m: None)
+        if got["runs"]:
+            show(f"runs: {got['runs']} new script runs")
+    except (Exception, SystemExit) as e:
+        show(f"runs: hook learn failed ({e}); the next learn catches up")
 
 
 # ---------- fold, stats, eval ----------

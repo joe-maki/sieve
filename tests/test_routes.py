@@ -100,6 +100,7 @@ class Routes(unittest.TestCase):
         self.saved = dict(core.CFG.data)
         core.CFG.data.update({"routes_store": os.path.join(self.d, "routes.jsonl"),
                               "usage_log": os.path.join(self.d, "usage.jsonl"),
+                              "cartographer": {"runs_store": os.path.join(self.d, "runs.jsonl")},
                               "routes_transcripts": [os.path.join(self.projects, "*", "*.jsonl"),
                                                      os.path.join(self.projects, "*", "*", "subagents", "*.jsonl")]})
         self.live = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)      # the session running these tests

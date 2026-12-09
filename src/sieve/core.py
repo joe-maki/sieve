@@ -59,10 +59,10 @@ GENERATED_MARK = "sieve:generated"
 def own_outputs():
     """(folders, files) sieve itself writes, wherever the config puts them: never indexed or graphed."""
     from . import misses, routes, usage, wide
-    from .cartographer import store as tstore
-    rs = routes.store_path()
+    from .cartographer import runs as truns, store as tstore
+    rs, xs = routes.store_path(), truns.store_path()
     files = {str(CFG.index), str(usage.log_path()), str(misses.log_path()), str(rs), str(routes.cursor_path(rs)),
-             str(tstore.store_path())}
+             str(tstore.store_path()), str(xs), str(truns.cursor_path(xs))}
     dirs = {str(wide.runs_dir())}
     return {os.path.normpath(d) for d in dirs}, {os.path.normpath(f) for f in files}
 

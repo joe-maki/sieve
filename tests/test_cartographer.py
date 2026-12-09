@@ -5,7 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from sieve import core  # noqa: E402
-from sieve.cartographer import commands as TC, export as X, graph as G, store as TS, units as U  # noqa: E402
+from sieve.cartographer import commands as TC, export as X, graph as G, runs as R, store as TS, tools as T, \
+    units as U  # noqa: E402
 
 
 def write(root, rel, text):
@@ -33,9 +34,10 @@ class Workspace(unittest.TestCase):
         reflog(ws, "vendor", ["clone"])
         write(ws, "vendor/README.md", "# someone else's code\n")
         reflog(ws, "Clone", ["clone"])                        # skipped for indexing, still a unit
-        write(ws, "lib/pyproject.toml", "[project]\nname='lib'\n")
+        write(ws, "lib/pyproject.toml", "[project]\nname='lib'\n\n[project.scripts]\nlibcli = \"lib.cli:main\"\n")
+        write(ws, "lib/src/lib/cli.py", '"""The lib command line."""\ndef main():\n    return 0\n')
         write(ws, "lib/README.md", "# Lib\n")
-        write(ws, "lab/2026-01-01-alpha-one/REPORT.md", "# Alpha one\nresult 1\n")
+        write(ws, "lab/2026-01-01-alpha-one/REPORT.md", "# Alpha one\nresult 1, from `../../app/scripts/run_eval.py`\n")
         write(ws, "lab/2026-01-02-alpha-two/REPORT.md", "# Alpha two\nBuilds on ../2026-01-01-alpha-one/REPORT.md "
                                                        "and ../../lib/README.md\n")
         write(ws, "lab/2026-01-02-alpha-two/sub/deep/README.md", "# inside a study: not a unit\n")
@@ -51,16 +53,41 @@ class Workspace(unittest.TestCase):
         write(ws, "lab/2026-01-04-gamma/map.txt", f"# {core.GENERATED_MARK} (thread map)\n"
                                                   "../2026-01-03-beta/REPORT.md ../../lib/README.md\n")
         write(ws, "scratch/README.md", "# scratch\n../lab/2026-01-03-beta/REPORT.md\n")
+        # scripts: cited elsewhere (run_eval), imported across units (shared), copied (gamma's copy), an entry
+        # point (lib's cli), a tool folder's wrapper (bin/mytool); lonely.py qualifies by nothing
+        run_eval = '"""Run the eval over every case."""\nimport sys\n' + "# padding\n" * 30 + \
+            'if __name__ == "__main__":\n    print(sys.argv)\n'
+        write(ws, "app/scripts/run_eval.py", run_eval)
+        write(ws, "lab/2026-01-04-gamma/run_eval_copy.py", run_eval)
+        os.utime(os.path.join(ws, "app/scripts/run_eval.py"), (1600000000, 1600000000))   # the original is older
+        write(ws, "app/scripts/lonely.py", '"""Never cited."""\nif __name__ == "__main__":\n    pass\n')
+        write(ws, "app/scripts/shared.py", '"""Helpers the lab imports."""\ndef f():\n    return 1\n')
+        write(ws, "lab/2026-01-02-alpha-two/analyze.py", f'import sys\nsys.path.insert(0, "{ws}/app/scripts")\n'
+              'import shared\nif __name__ == "__main__":\n    shared.f()\n')
+        os.chmod(write(t, "bin/mytool", '#!/bin/sh\n# mytool: runs the app\'s eval\n'
+                                       'exec python3 "$HOME/ws/app/scripts/run_eval.py" "$@"\n'), 0o755)
+        write(t, "bin/mytool.bak-2026-01-01", "#!/bin/sh\necho old\n")                   # a backup copy: never a tool
+        # one transcript: a Bash call that runs two scripts (arguments are never stored)
+        bash = {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command":
+                "cd app && python3 -u scripts/run_eval.py --token SECRET123 | head; python3 -c 'print(1)'; "
+                "mytool x; bash /tmp/throwaway.sh; python3 $TMPDIR/y.py"}}
+        write(t, "transcripts/proj/s1.jsonl", json.dumps({"type": "assistant", "sessionId": "s1", "cwd": ws,
+              "timestamp": "2026-01-05T10:00:00Z", "message": {"content": [bash]}}) + "\n")
         cfgp = os.path.join(t, "config.json")
         Path(cfgp).write_text(json.dumps({"roots": [ws], "index": os.path.join(ws, "out", "i.sqlite"),
                                           "skip_dir_names": core.DEFAULTS["skip_dir_names"] + ["Clone"],
+                                          "routes_transcripts": [os.path.join(t, "transcripts", "*", "*.jsonl")],
                                           "cartographer": {"ignore": [os.path.join(ws, "scratch")],
-                                                      "broadcasters": [os.path.join(ws, "lib")]}}))
+                                                           "broadcasters": [os.path.join(ws, "lib")],
+                                                           "tool_dirs": [os.path.join(t, "bin")],
+                                                           "runs_store": os.path.join(t, "runs.jsonl")}}))
         cls._home = core.HOME
         core.HOME = t
         core.reload(cfgp)
         cls.c, _ = core.connect()
         core.build(cls.c, verbose=False)
+        cls.t = t
+        cls.learned = R.learn(show=lambda m: None)
         cls.store = os.path.join(t, "cartographer.json")
         cls.meta = TS.build(cls.c, out=cls.store, quiet=True)
         cls.db = TS.load(cls.store)
@@ -168,6 +195,72 @@ class Workspace(unittest.TestCase):
             self.assertIn(core.GENERATED_MARK, fh.read(300))
         n2, m2 = X.graphml(self.db, out, "all")
         self.assertGreater(m2, m)                                                 # adds unit edges and isPartOf
+
+    def tool(self, rel):
+        return self.units.get(os.path.join(self.ws, rel)) or self.units.get(os.path.join(self.t, rel))
+
+    def test_tools_qualify_without_runs(self):
+        kinds = {rel: (self.tool(rel) or {}).get("kind") for rel in (
+            "app/scripts/run_eval.py", "app/scripts/shared.py", "lab/2026-01-04-gamma/run_eval_copy.py",
+            "lib/src/lib/cli.py", "bin/mytool", "app/scripts/lonely.py", "bin/mytool.bak-2026-01-01",
+            "lab/2026-01-02-alpha-two/analyze.py")}
+        self.assertEqual(kinds, {"app/scripts/run_eval.py": "tool", "app/scripts/shared.py": "tool",
+                                 "lab/2026-01-04-gamma/run_eval_copy.py": "tool", "lib/src/lib/cli.py": "tool",
+                                 "bin/mytool": "tool", "app/scripts/lonely.py": None,
+                                 "bin/mytool.bak-2026-01-01": None, "lab/2026-01-02-alpha-two/analyze.py": None})
+        r = self.tool("app/scripts/run_eval.py")
+        self.assertEqual(r["summary"], "Run the eval over every case.")             # docstring, never executed
+        self.assertTrue(any(q.startswith("cited by") for q in r["qualified_by"]))
+        self.assertEqual(r["top"], os.path.join(self.ws, "app"))                     # folds into its repo
+        self.assertEqual(self.tool("lib/src/lib/cli.py")["entry"], "libcli")
+        self.assertEqual(self.tool("bin/mytool")["top"], os.path.join(self.t, "bin/mytool"))  # tool folder: itself
+        self.assertEqual(self.units[os.path.join(self.t, "bin")]["kind"], "tooldir")
+
+    def test_code_edges(self):
+        rel = lambda p: os.path.relpath(p, self.t)
+        got = {(rel(e["source"]), rel(e["target"]), e["relation"]) for e in self.db.edges
+               if e["metadata"]["level"] == "unit" and e["relation"] != "isPartOf"}
+        self.assertIn(("ws/lab/2026-01-02-alpha-two", "ws/app/scripts/shared.py", "imports"), got)
+        self.assertIn(("ws/lab/2026-01-04-gamma/run_eval_copy.py", "ws/app/scripts/run_eval.py", "wasDerivedFrom"), got)
+        self.assertIn(("bin/mytool", "ws/app/scripts/run_eval.py", "wraps"), got)
+        self.assertIn(("ws/lab/2026-01-01-alpha-one", "ws/app/scripts/run_eval.py", "references"), got)  # lands on the tool
+        top = {(rel(e["source"]), rel(e["target"])) for e in self.db.edges if e["metadata"]["level"] == "top"}
+        self.assertIn(("ws/lab/2026-01-02-alpha-two", "ws/app"), top)              # imports roll up like links
+
+    def test_runs_are_metadata_and_never_store_arguments(self):
+        self.assertEqual(self.learned["runs"], 2)                 # run_eval and mytool; -c, /tmp and $TMPDIR skipped
+        with open(os.path.join(self.t, "runs.jsonl")) as fh:
+            text = fh.read()
+        self.assertNotIn("SECRET123", text)
+        self.assertNotIn("--token", text)
+        ev = [json.loads(x) for x in text.splitlines()]
+        self.assertEqual({e["script"] for e in ev}, {"~/ws/app/scripts/run_eval.py", "~/bin/mytool"})
+        r = self.tool("app/scripts/run_eval.py")
+        self.assertEqual((r["runs"], r["sessions"], r["last_run"]), (1, 1, "2026-01-05T10:00:00Z"))
+        self.assertNotIn("runs", self.tool("lib/src/lib/cli.py"))  # never run, still a tool
+        self.assertEqual(R.learn(show=lambda m: None)["runs"], 0)                    # nothing new: no duplicates
+        own = core.own_outputs()[1]
+        self.assertIn(os.path.join(self.t, "runs.jsonl"), own)
+
+    def test_scripts_in_commands(self):
+        f = lambda c, cwd="/w": R.scripts_in(c, cwd)
+        self.assertEqual(f("cd sub && python3 a.py x"), ["/w/sub/a.py"])
+        self.assertEqual(f("FOO=1 timeout 60 uv run --with x b.py"), ["/w/b.py"])
+        self.assertEqual(f("python3 -m pkg.mod; python3 -c 'x'"), [])
+        self.assertEqual(f("nohup bash ./go.sh > log 2>&1 &"), ["/w/go.sh"])
+        self.assertEqual(f("cat x.py | python3 - "), [])
+        self.assertEqual(f("/w/tools/run.py --n 3"), ["/w/tools/run.py"])
+
+    def test_tools_command(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            TC.cmd_tools(self.db, "eval")
+            TC.cmd_hop(self.db, os.path.join(self.ws, "app/scripts/run_eval.py"))
+            TC.cmd_report(self.db)
+        out = buf.getvalue()
+        self.assertIn("Run the eval over every case.", out)
+        self.assertIn("tool because:", out)
+        self.assertIn("Tools (", out)
 
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)

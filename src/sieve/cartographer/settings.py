@@ -6,7 +6,10 @@
       "broadcaster": {"auto": true, "sd": 3.0, "floor": 20, "ratio": 10},
       "broadcasters": [],              // globs: always treat these units as broadcasters
       "not_broadcasters": [],          // globs: never, even when the automatic rule fires
-      "ignore": []                     // globs: folders or files that are neither units nor edge ends
+      "ignore": [],                    // globs: folders or files that are neither units nor edge ends
+      "tool_dirs": [],                 // folders whose scripts are all tools (such as ~/bin), roots or not
+      "capture_runs": true,            // record script runs from Claude Code transcripts (metadata only)
+      "runs_store": null               // default: runs.jsonl beside the index
     }
 
 A broadcaster is a unit that cites nearly everything and is cited by almost nothing (an eval folder whose test
@@ -24,6 +27,9 @@ DEFAULTS = {
     "broadcasters": [],
     "not_broadcasters": [],
     "ignore": [],
+    "tool_dirs": [],
+    "capture_runs": True,
+    "runs_store": None,
 }
 
 

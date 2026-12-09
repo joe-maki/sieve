@@ -86,8 +86,10 @@ sieve miss --list [--days N]
                           whether the document was shown, and where find ranks it now
 sieve cartographer build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
 sieve cartographer export --graphml FILE [--level top|unit|all]        (`sieve carto` for short)
-                          a graph of the projects, studies, components and notes under the roots: what
-                          each folder is, what links to what, hubs and bridges (see Cartographer)
+sieve cartographer tools [UNIT|WORDS] [--sort cited|runs|recent] | learn [--full]
+                          a graph of the projects, studies, components, notes and tools under the roots:
+                          what each folder is, what links to what, hubs and bridges, which scripts are
+                          shared tools and how often they run (see Cartographer)
 sieve show FILE LINE|#N   the section holding that line, or section N
 sieve tree FILE           outline with section numbers, lines and word counts
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
@@ -204,6 +206,7 @@ All beside the index in `~/.cache/sieve/` unless configured elsewhere:
 | `wide/<run>/` | one folder per wide cast: question, wordings and baseline (`run.json`), map, shelf, passages, briefs, the subagents' picks, `result.json` |
 | `routes.jsonl`, `routes.cursor.json` | see Routes |
 | `cartographer.json` | the graph, in JSON Graph Format v2: units, edges with evidence and dates, communities and roles. `sieve cartographer build` rebuilds it |
+| `runs.jsonl`, `runs.cursor.json` | script runs seen in Claude Code transcripts: which script, when, which session (never its arguments). See Cartographer |
 
 sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
 writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
@@ -286,7 +289,36 @@ their own docs or code become `component`s of the unit above. A study is a leaf:
 path in another; each citing document adds 1/√k, where k is the number of units it links to, so an index that
 links everything adds little to each edge. `related`: a `[[wiki-link]]` between notes (`-`, `_` and spaces match
 each other). `isPartOf`: the folder tree. Components roll up into their repo or project for the project-level
-graph.
+graph; a rolled-up edge keeps each relation's share of its weight (`weights`).
+
+**Tools.** A script (a `.sh`, or a `.py` with a shebang or a `__main__` block) becomes its own `tool` node, under
+the unit that holds it, when any of these holds:
+- a document outside the script's own folder names its path;
+- a manifest declares it as an entry point (`[project.scripts]` in pyproject.toml, `bin` in package.json);
+- it sits in a folder listed in `tool_dirs` (such as `~/bin`), which needn't be under a root;
+- Python code in another unit imports it (a module qualifies this way without a `__main__` block);
+- a file with the same contents sits in another unit.
+
+How often a script ran is not a qualifier, because transcripts are swept after about 30 days, and a tool put down
+for months still counts. Other scripts stay folded into their folder. The tool's summary is its module docstring,
+the argparse description or a shell script's first comment, read with `ast` and never executed. Tools fold into
+their unit's project in the project-level graph (a tool in a tool folder stays itself) and add three
+relations:
+- `imports`: Python imports, resolved through the importing file's folder and literal `sys.path` entries;
+- `wraps`: a tool-folder wrapper → the paths it runs;
+- `wasDerivedFrom` (PROV): a copied script → the oldest file with the same contents.
+
+Each source file spreads one unit of weight across the units it reaches, as a document does. Pairs inside one
+unit's own subtree are structure, not edges. A copy or an import means "builds on", not "same effort".
+
+**Runs** are captured from now on, as metadata. `sieve carto learn` (and the Stop/SessionEnd hook that already runs
+`sieve routes learn --hook`) reads Bash calls in Claude Code transcripts and appends one event per script run to
+`runs.jsonl`: script path, time, session, project folder, and whether it was a subagent. Arguments are never kept.
+`cd` is followed, `python`, `uv run`, `bash`/`sh`/`zsh` and direct paths are recognised, `-c`/`-m` and throwaway
+temp scripts are skipped. The first learn backfills whatever transcripts are still on disk. `build` adds `runs`,
+`sessions`, `first_run` and `last_run` to each tool, and counts other scripts' runs toward the unit that holds
+them. Run capture reads the transcripts `routes_transcripts` names and honours `routes_exclude` (projects and
+sessions).
 
 **Measures** on the project-level graph: Louvain communities; Guimerà–Amaral roles (`provincial hub`: the centre
 of one community; `connector hub`: a hub linked across communities; `connector`: a bridge); betweenness for
@@ -300,7 +332,10 @@ sieve carto hop shared-lib         # neighbours, strongest first: ← cites it, 
 sieve carto hop app/parser         # a component: edges of its whole subtree
 sieve carto units ~/projects       # the unit tree, with why each folder got its kind
 sieve carto report                 # hubs, bridges, broadcasters, components cited from many other
-                                   # projects, vendored clones, projects and studies linked to nothing
+                                   # projects, tools, vendored clones, projects and studies linked to nothing
+sieve carto tools                  # every tool: what it does, who cites, imports or wraps it, runs
+sieve carto tools corpus registry  # tools whose name, path or summary hold all the words
+sieve carto tools app --sort runs  # the tools in one unit, most run first
 ```
 
 Configuration, every key optional:
@@ -312,12 +347,16 @@ Configuration, every key optional:
   "broadcaster": {"auto": true, "sd": 3.0, "floor": 20, "ratio": 10},
   "broadcasters": [],
   "not_broadcasters": [],
-  "ignore": []
+  "ignore": [],
+  "tool_dirs": [],
+  "capture_runs": true,
+  "runs_store": null
 }
 ```
 
 `broadcasters` and `not_broadcasters` are globs that force or veto the flag; `ignore` (globs) leaves folders
-or files out of the graph entirely. `store` defaults to `cartographer.json` beside the index.
+or files out of the graph entirely. `store` defaults to `cartographer.json` beside the index, and `runs_store` to
+`runs.jsonl` beside it. `capture_runs: false` stops run capture (the hook and `learn` then record nothing).
 
 ## Privacy
 
@@ -329,8 +368,10 @@ sieve sends nothing anywhere; everything it writes stays in the files listed abo
   includes sieve's output and the wide-cast packets (folder names, titles, extracts and passages), which Claude
   subagents read.
 - `sieve routes learn` reads your Claude Code transcripts but stores only find wordings, document paths, hashes,
-  times and session ids, never message text.
-- To remove what sieve keeps, delete the files: `routes.jsonl` and `routes.cursor.json`, `misses.jsonl`,
+  times and session ids, never message text. `sieve carto learn` stores script paths, times and session ids,
+  never a command's arguments.
+- To remove what sieve keeps, delete the files: `routes.jsonl` and `routes.cursor.json`, `runs.jsonl` and
+  `runs.cursor.json`, `misses.jsonl`,
   `usage.jsonl`, the `wide/` folder, and `index.sqlite`.
 
 ## How well does it work?

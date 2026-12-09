@@ -11,7 +11,9 @@
   sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]  /  sieve miss --list
                                        log a document an answer missed (sieve fills in the session's finds)
   sieve cartographer build | units [PATH] [--depth N] | hop NODE [-n N] [--fine] | hubs | report | export --graphml F
-                                       a graph of projects, studies, components and notes: hubs, bridges, neighbours
+                    | tools [PATH|WORDS] [--sort cited|runs|recent] | learn [--full]
+                                       a graph of projects, studies, components, notes and tools: hubs, bridges,
+                                       neighbours; learn records script runs from transcripts (metadata only)
                                        (`carto` for short; stored as JSON Graph Format)
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
@@ -417,9 +419,12 @@ def main(argv=None):
                     "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
     te = sp.add_parser("cartographer", aliases=["carto"],
-                       help="graph of projects, studies, components and notes: hubs, bridges, hops")
-    te.add_argument("action", choices=["build", "units", "hop", "hubs", "report", "export"])
-    te.add_argument("target", nargs="?", help="units: folder to start from; hop: a unit (path, id or unique part)")
+                       help="graph of projects, studies, components, notes and tools: hubs, bridges, hops")
+    te.add_argument("action", choices=["build", "units", "hop", "hubs", "tools", "report", "export", "learn"])
+    te.add_argument("target", nargs="?", help="units: folder to start from; hop: a unit (path, id or unique part); "
+                    "tools: a unit to list the tools of, or words to match")
+    te.add_argument("--sort", choices=["cited", "runs", "recent"], default="cited", help="tools: order")
+    te.add_argument("--full", action="store_true", help="learn: re-read every transcript")
     te.add_argument("-n", type=int, default=15, help="how many rows")
     te.add_argument("--depth", type=int, default=2, help="units: levels to show")
     te.add_argument("--fine", action="store_true", help="hop: unit-level edges instead of project level")
@@ -460,7 +465,13 @@ def main(argv=None):
             c, _ = core.connect()
             TS.build(c)
             return 0
+        if a.action == "learn":
+            from .cartographer import runs
+            runs.learn(a.full)
+            return 0
         g = TS.load()
+        if a.action == "tools":
+            return TC.cmd_tools(g, a.target, a.n if a.n != 15 else 40, a.sort)
         if a.action == "units":
             return TC.cmd_units(g, a.target, a.depth)
         if a.action == "hop":

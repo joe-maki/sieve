@@ -1,4 +1,4 @@
-"""`sieve cartographer …` subcommands: build, units, hop, hubs, report, export."""
+"""`sieve cartographer …` subcommands: build, units, hop, hubs, tools, report, export (learn lives in runs.py)."""
 import os
 
 from . import store as S
@@ -62,6 +62,8 @@ class View:
             bits.append(r["flag"])
         if r["docs"]:
             bits.append(f"{r['docs']} docs, last {_day(r['last'])}")
+        if r.get("runs"):
+            bits.append(f"run {r['runs']}× in {r['sessions']} sessions, last {_day(r['last_run'])}")
         return " · ".join(bits)
 
     def edges(self, p, level):
@@ -93,11 +95,16 @@ def cmd_units(g, path=None, depth=2):
                 print("  " * (d + 1) + f"… {len(ch)} more below")
             return
         notes = [c for c in ch if v.u[c]["kind"] == "note"]
+        tools = [c for c in ch if v.u[c]["kind"] == "tool"]
         for c in ch:
-            if v.u[c]["kind"] != "note":
+            if v.u[c]["kind"] not in ("note", "tool"):
                 walk(c, d + 1)
         if notes:
             print("  " * (d + 1) + f"{len(notes)} notes")
+        if tools:
+            names = [os.path.basename(t) for t in tools]
+            print("  " * (d + 1) + f"{len(tools)} tools: " + ", ".join(names[:8]) + (" …" if len(names) > 8 else "") +
+                  f"   ({CMD} tools {v.s(p)!r})")
     for p in roots:
         walk(p, 0)
 
@@ -110,6 +117,10 @@ def cmd_hop(g, arg, n=15, fine=False):
     print(f"{v.s(p)}  ({v.tag(p)})")
     if r["top"] != p:
         print(f"  part of {v.s(r['top'])}")
+    if r["kind"] == "tool":
+        if r.get("summary"):
+            print(f"  “{r['summary']}”")
+        print(f"  tool because: {'; '.join(r.get('qualified_by') or [])}")
     if r["role"]:
         print(f"  role: {r['role']} · community {r['community']} · z {r['z']:.1f} · participation {r['p']:.2f}"
               f" · {r['degree']} neighbours")
@@ -173,6 +184,59 @@ def cmd_hubs(g, n=20):
               "cartographer.broadcaster {sd, floor, ratio}.")
 
 
+def _tool_rows(v, arg=None):
+    rows = [r for r in v.u.values() if r["kind"] == "tool"]
+    if arg:
+        base = os.path.normpath(os.path.abspath(os.path.expanduser(arg)))
+        try:
+            p = v.resolve(arg)
+        except SystemExit:
+            p = None
+        if p and v.u[p]["kind"] != "tool":           # a unit: its tools and the tools below it
+            rows = [r for r in rows if r["path"].startswith(p + os.sep)]
+        elif not os.path.exists(base) or p is None:   # otherwise words to match in the name, path or summary
+            words = arg.lower().split()
+            rows = [r for r in rows if all(w in (r["path"] + " " + (r.get("summary") or "")).lower() for w in words)]
+        else:
+            rows = [v.u[p]]
+    return rows
+
+
+def cmd_tools(g, arg=None, n=40, sort="cited"):
+    """Scripts that count as tools, with what they do (docstring), why they count, who cites them and how often
+    they were run (runs only since capture began)."""
+    v = View(g)
+    rows = _tool_rows(v, arg)
+    cites = {r["path"]: sum(1 for e in g.inn[("unit", r["path"])] if e["relation"] == "references") for r in rows}
+    users = {r["path"]: sum(1 for e in g.inn[("unit", r["path"])] if e["relation"] in ("imports", "wraps"))
+             for r in rows}
+    key = {"cited": lambda r: (-(r["ext_in"] or 0), -cites[r["path"]], r["path"]),
+           "runs": lambda r: (-(r.get("runs") or 0), -(r.get("sessions") or 0), r["path"]),
+           "recent": lambda r: (r.get("last_run") or "", r["path"])}[sort]
+    rows = sorted(rows, key=key, reverse=(sort == "recent"))
+    if not rows:
+        print("cartographer: no tools match" + (f" {arg!r}" if arg else ""))
+        return
+    print(f"{len(rows)} tools" + (f" matching {arg!r}" if arg else "") + f", by {sort}:")
+    for r in rows[:n]:
+        bits = []
+        if r["ext_in"]:
+            bits.append(f"cited from {r['ext_in']} other projects")
+        if cites[r["path"]]:
+            bits.append(f"{cites[r['path']]} citing units")
+        if users[r["path"]]:
+            bits.append(f"imported or wrapped by {users[r['path']]}")
+        if r.get("entry"):
+            bits.append(f"entry point {r['entry']}")
+        if r.get("runs"):
+            bits.append(f"run {r['runs']}× / {r['sessions']} sessions, last {_day(r['last_run'])}")
+        print(f"  {v.s(r['path'])}" + (f"  — {r['summary']}" if r.get("summary") else ""))
+        print(f"      {' · '.join(bits) or r['why']}")
+    if len(rows) > n:
+        print(f"  … {len(rows) - n} more (-n to see more)")
+    print(f"\nFollow one: {CMD} hop PATH   (who cites, imports, wraps or copied it)")
+
+
 def cmd_report(g, n=12):
     v = View(g)
     m = g.meta
@@ -189,6 +253,24 @@ def cmd_report(g, n=12):
         print("\nComponents cited from many other projects (sub-project, shared library or misplaced data?):")
         for r in promo:
             print(f"  {r['ext_in']:3}  {v.s(r['path'])}  (in {v.s(r['top'])})")
+    tools = [r for r in v.u.values() if r["kind"] == "tool"]
+    if tools:
+        why = {}
+        for r in tools:
+            for q in r.get("qualified_by") or []:
+                k = q.split(" ")[0] if not q.startswith("in a tool") else "tool folder"
+                why[k] = why.get(k, 0) + 1
+        print(f"\nTools ({len(tools)}): " + ", ".join(f"{k} {c}" for k, c in sorted(why.items(), key=lambda x: -x[1])))
+        for r in sorted(tools, key=lambda r: -(r["ext_in"] or 0))[:min(n, 8)]:
+            if r["ext_in"]:
+                print(f"  {r['ext_in']:3}  {v.s(r['path'])}" + (f"  — {r['summary']}" if r.get("summary") else ""))
+        ran = sorted((r for r in tools if r.get("runs")), key=lambda r: -r["runs"])[:min(n, 8)]
+        if ran:
+            print("  most run (since capture began): " +
+                  ", ".join(f"{os.path.basename(r['path'])} {r['runs']}×" for r in ran))
+        copies = sum(1 for e in g.edges if e["relation"] == "wasDerivedFrom" and e["metadata"]["level"] == "unit")
+        if copies:
+            print(f"  {copies} scripts are copies of a script in another unit (relation wasDerivedFrom)")
     vend = [r for r in v.u.values() if r["kind"] == "vendored"]
     if vend:
         print(f"\nVendored clones ({len(vend)}): " + ", ".join(sorted(os.path.basename(r["path"]) for r in vend)[:n]) +

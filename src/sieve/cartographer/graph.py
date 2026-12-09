@@ -19,10 +19,11 @@ NAME_RE = re.compile(r"^name:\s*(.+?)\s*$", re.M)
 
 def top_of(units, path):
     """The unit a node rolls up to in the project-level graph: components and packages fold into the repo or
-    project that owns them; studies, notes, projects, repos, vendored clones and data stay themselves."""
+    project that owns them, and so do tools (scripts); studies, notes, projects, repos, vendored clones and data
+    stay themselves. A tool in a container, log or tool folder stays itself."""
     u = units[path]
-    while u.kind in ("component", "package") and u.parent and units[u.parent].kind not in ("container", "log",
-                                                                                            "notes"):
+    while u.kind in ("component", "package", "tool") and u.parent and \
+            units[u.parent].kind not in ("container", "log", "notes", "tooldir"):
         u = units[u.parent]
     return u.path
 
@@ -71,7 +72,10 @@ def link_edges(conn, units, resolve, ignore=None):
     edges = {}
     for did, targets in per_doc.items():
         path, su, mtime = docs[did]
-        tg = {t: ls for t, ls in targets.items() if t not in ancestors(su) and su not in ancestors(t)}
+        # a doc never links to its own unit's ancestors or descendants, except a tool: a README naming its own
+        # script documents that tool
+        tg = {t: ls for t, ls in targets.items()
+              if t not in ancestors(su) and (su not in ancestors(t) or units[t].kind == "tool")}
         if not tg:
             continue
         w = 1.0 / math.sqrt(len(tg))
