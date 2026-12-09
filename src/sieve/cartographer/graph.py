@@ -17,13 +17,19 @@ WIKI_RE = re.compile(r"\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]")
 NAME_RE = re.compile(r"^name:\s*(.+?)\s*$", re.M)
 
 
-def top_of(units, path):
-    """The unit a node rolls up to in the project-level graph: components and packages fold into the repo or
-    project that owns them, and so do tools (scripts); studies, notes, projects, repos, vendored clones and data
-    stay themselves. A tool in a container, log or tool folder stays itself."""
+def top_of(units, path, roles=None):
+    """The unit a node rolls up to in the project-level graph. Tools (scripts) fold into the unit that holds them.
+    Without roles (the first pass), components and packages fold into their owner; with roles (judge.role), the
+    folders judged `part` fold and units and resources stay themselves. Nothing folds into a container, log, notes
+    or tool folder: those only group."""
+    def folds(u):
+        if u.kind == "tool":
+            return True
+        if roles is not None and u.path in roles:
+            return roles[u.path] == "part"
+        return u.kind in ("component", "package")
     u = units[path]
-    while u.kind in ("component", "package", "tool") and u.parent and \
-            units[u.parent].kind not in ("container", "log", "notes", "tooldir"):
+    while folds(u) and u.parent and units[u.parent].kind not in ("container", "log", "notes", "tooldir"):
         u = units[u.parent]
     return u.path
 

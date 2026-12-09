@@ -290,6 +290,17 @@ class Workspace(unittest.TestCase):
             self.assertEqual([rr("specs/feature-x"), rr("specs/feature-x/tasks"), rr("archive/2025"),
                               rr("node_modules")], ["unit", "part", "resource", "hidden"])
 
+    def test_build_stores_roles_and_folds_parts(self):
+        n = self.db.nodes
+        p = lambda rel: n[os.path.join(self.ws, rel)]
+        self.assertEqual((p("app/docs")["role"], p("app/docs")["top"]), ("part", os.path.join(self.ws, "app")))
+        self.assertEqual((p("vendor")["role"], p("vendor")["top"]), ("resource", os.path.join(self.ws, "vendor")))
+        self.assertTrue(p("app")["role_why"])                              # every role shows its evidence
+        self.assertIn("roles", self.db.meta)
+        self.assertTrue(all("hub_role" in r for r in n.values()))
+        ev = JD.Evidence(self.db, self.c)
+        self.assertIsNone(ev.named_note(os.path.join(self.ws, "app/scripts")))   # generic names never match
+
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)
         self.assertEqual(v.resolve("lab"), os.path.join(self.ws, "lab"))

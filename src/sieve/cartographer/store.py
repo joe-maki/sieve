@@ -19,6 +19,7 @@ from . import graph as G
 from . import runs as R
 from . import settings
 from . import tools as T
+from . import judge as J
 from . import units as U
 
 FORMAT = "JSON Graph Format v2"
@@ -62,13 +63,41 @@ def build(conn, out=None, quiet=False):
         for k, e in src.items():
             edges[(k[0], k[1], rel)] = e
     edges.update(xedges)
-    top = {p: G.top_of(units, p) for p in units}
+    runs_by = _runs_by_unit(st, resolve)
+    doc = _assemble(units, edges, stats, st, tmeta, runs_by, cfg)
+    if st.get("roles", True):
+        # second pass: judge each folder's role from the first-pass graph, then roll the edges up again so
+        # parts fold into their owner, hidden folders drop out, and units and resources stay nodes
+        ev = J.Evidence(Graph(doc), conn)
+        roles = {p: J.role(ev, p) for p, u in units.items() if u.kind not in ("note", "tool")}
+        doc = _assemble(units, edges, stats, st, tmeta, runs_by, cfg, roles)
+    meta = doc["graph"]["metadata"]
+    meta["seconds"] = round(time.time() - t0, 1)
+    out = out or store_path()
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    tmp = out + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(doc, fh, separators=(",", ":"), ensure_ascii=False)
+    os.replace(tmp, out)
+    if not quiet:
+        print(f"cartographer: {meta['units']} units ({meta['tools']} tools), {meta['top_nodes']} top-level nodes linked, "
+              f"{meta['edges_top']} top-level edges, {meta['communities']} communities · {meta['seconds']}s → "
+              f"{short(out)}")
+    return meta
+
+
+def _assemble(units, edges, stats, st, tmeta, runs_by, cfg, roles=None):
+    """The JGF document: unit-level edges, edges rolled up to top units, communities, hub roles, broadcasters.
+    roles = {path: (role, margin, why)} from judge.role, or None for the first pass."""
+    rname = {p: r[0] for p, r in roles.items()} if roles else None
+    hidden = {p for p, r in (rname or {}).items() if r == "hidden"}
+    top = {p: G.top_of(units, p, rname) for p in units}
 
     # project-level graph: roll every edge up to its top units, dropping pairs that are inside one top unit
     tedges = {}
     for (a, b, rel), e in edges.items():
         ta, tb = top[a], top[b]
-        if ta == tb:
+        if ta == tb or ta in hidden or tb in hidden:
             continue
         t = tedges.setdefault((ta, tb), {"weight": 0.0, "n_docs": 0, "n_links": 0, "first": e["first"],
                                          "last": e["last"], "evidence": [], "rels": set(), "by_rel": {}})
@@ -81,7 +110,7 @@ def build(conn, out=None, quiet=False):
             if e[f] is not None:
                 t[f] = e[f] if t[f] is None else fn(t[f], e[f])
         t["evidence"] = (t["evidence"] + e["evidence"])[:3]
-    tops = {p for p in units if top[p] == p and units[p].kind not in SKIP_TOP}
+    tops = {p for p in units if top[p] == p and units[p].kind not in SKIP_TOP and p not in hidden}
     flags = broadcaster_flags(st, tedges, tops)
     citers = {}                                 # unit -> top units outside its own top that cite it (or below it)
     for (a, b, rel) in edges:
@@ -99,17 +128,20 @@ def build(conn, out=None, quiet=False):
     for p, u in units.items():
         s = stats.get(p, [0, None, None])
         r = rl.get(p, {})
-        nodes[p] = {"label": os.path.basename(p) or p, "metadata": {
-            "id": f"{u.kind}:{short(p)}", "kind": u.kind, "parent": u.parent, "top": top[p], "why": u.why,
-            "docs": s[0], "first": iso(s[1]), "last": iso(s[2]), "community": comm.get(p), "z": _r(r.get("z")),
-            "p": _r(r.get("p")), "role": r.get("role"), "betweenness": _r(btw.get(p), 5), "degree": r.get("degree"),
-            "strength": _r(r.get("strength")), "flag": "broadcaster" if p in flags else None,
-            "flag_why": flags.get(p), "ext_in": len(citers.get(p, ()))}}
+        md = {"id": f"{u.kind}:{short(p)}", "kind": u.kind, "parent": u.parent, "top": top[p], "why": u.why,
+              "docs": s[0], "first": iso(s[1]), "last": iso(s[2]), "community": comm.get(p), "z": _r(r.get("z")),
+              "p": _r(r.get("p")), "hub_role": r.get("role"), "betweenness": _r(btw.get(p), 5),
+              "degree": r.get("degree"), "strength": _r(r.get("strength")),
+              "flag": "broadcaster" if p in flags else None, "flag_why": flags.get(p),
+              "ext_in": len(citers.get(p, ())), "role": None, "role_margin": None, "role_why": None}
+        if roles and p in roles:
+            md["role"], md["role_margin"], md["role_why"] = roles[p][0], roles[p][1], list(roles[p][2])[:3]
+        nodes[p] = {"label": os.path.basename(p) or p, "metadata": md}
     for p, m in tmeta.items():
         nodes[p]["metadata"].update({"summary": m["label"], "lang": m["lang"], "entry": m["entry"],
                                      "qualified_by": m["qualified_by"]})
     # runs: a tool keeps its own; any other script's runs count toward the unit that holds it
-    for p, x in _runs_by_unit(st, resolve).items():
+    for p, x in runs_by.items():
         nodes[p]["metadata"].update(x)
 
     def edge(a, b, rel, level, e):
@@ -124,23 +156,13 @@ def build(conn, out=None, quiet=False):
     elist += [edge(a, b, ",".join(sorted(e["rels"])), "top", e) for (a, b), e in tedges.items()]
     elist += [{"source": p, "target": u.parent, "relation": "isPartOf", "directed": True,
                "metadata": {"level": "unit", "provenance": "EXTRACTED"}} for p, u in units.items() if u.parent]
+    roles_n = collections.Counter(rname.values()) if rname else {}
     meta = {"generator": f"{core.GENERATED_MARK} · sieve cartographer", "format": FORMAT, "built": iso(time.time()),
             "roots": cfg.roots, "units": len(units), "tools": len(tmeta), "top_nodes": len(adj), "edges_unit": len(edges),
             "edges_top": len(tedges), "communities": len(set(comm.values())), "broadcasters": sorted(flags),
-            "vocabulary": VOCABULARY, "seconds": round(time.time() - t0, 1)}
-    doc = {"graph": {"id": "cartographer", "type": "sieve cartographer", "directed": True, "metadata": meta,
-                     "nodes": nodes, "edges": elist}}
-    out = out or store_path()
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    tmp = out + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(doc, fh, separators=(",", ":"), ensure_ascii=False)
-    os.replace(tmp, out)
-    if not quiet:
-        print(f"cartographer: {meta['units']} units ({meta['tools']} tools), {meta['top_nodes']} top-level nodes linked, "
-              f"{meta['edges_top']} top-level edges, {meta['communities']} communities · {meta['seconds']}s → "
-              f"{short(out)}")
-    return meta
+            "roles": dict(roles_n), "vocabulary": VOCABULARY, "seconds": None}
+    return {"graph": {"id": "cartographer", "type": "sieve cartographer", "directed": True, "metadata": meta,
+                      "nodes": nodes, "edges": elist}}
 
 
 def _runs_by_unit(st, resolve):

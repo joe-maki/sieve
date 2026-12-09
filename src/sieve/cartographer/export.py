@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape, quoteattr
 from .. import core
 
 NODE_KEYS = [("label", "string"), ("kind", "string"), ("parent", "string"), ("top", "string"), ("why", "string"),
-             ("docs", "int"), ("first", "string"), ("last", "string"), ("community", "int"), ("role", "string"),
+             ("docs", "int"), ("first", "string"), ("last", "string"), ("community", "int"), ("role", "string"), ("hub_role", "string"),
              ("betweenness", "double"), ("degree", "int"), ("flag", "string"), ("ext_in", "int")]
 EDGE_KEYS = [("relation", "string"), ("level", "string"), ("weight", "double"), ("docs", "int"),
              ("first", "string"), ("last", "string"), ("evidence", "string")]

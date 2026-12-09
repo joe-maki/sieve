@@ -55,9 +55,9 @@ class View:
 
     def tag(self, p):
         r = self.u[p]
-        bits = [r["kind"]]
-        if r["role"] in ROLE_MARK:
-            bits.append(ROLE_MARK[r["role"]])
+        bits = [f"{r['role']}: {r['kind']}" if r.get("role") else r["kind"]]
+        if r.get("hub_role") in ROLE_MARK:
+            bits.append(ROLE_MARK[r["hub_role"]])
         if r["flag"]:
             bits.append(r["flag"])
         if r["docs"]:
@@ -121,8 +121,10 @@ def cmd_hop(g, arg, n=15, fine=False):
         if r.get("summary"):
             print(f"  “{r['summary']}”")
         print(f"  tool because: {'; '.join(r.get('qualified_by') or [])}")
-    if r["role"]:
-        print(f"  role: {r['role']} · community {r['community']} · z {r['z']:.1f} · participation {r['p']:.2f}"
+    if r.get("role_why"):
+        print(f"  {r['role']} because: {'; '.join(r['role_why'])}")
+    if r.get("hub_role"):
+        print(f"  hub role: {r['hub_role']} · community {r['community']} · z {r['z']:.1f} · participation {r['p']:.2f}"
               f" · {r['degree']} neighbours")
     out, inn = v.edges(p, level)
     nb = {}
@@ -153,19 +155,19 @@ def cmd_hop(g, arg, n=15, fine=False):
     if flagged:
         print(f"  also linked with {len(flagged)} broadcaster(s), which cite nearly everything: " +
               ", ".join(v.s(q) for q in flagged))
-    hubs = [q for q in ranked[:n] if v.u[q]["role"] in ROLE_MARK]
+    hubs = [q for q in ranked[:n] if v.u[q].get("hub_role") in ROLE_MARK]
     if hubs:
         print("\nNext hops worth taking (hubs and bridges among the neighbours):")
         for q in hubs:
-            print(f"  {CMD} hop {v.s(q)!r}   # {v.u[q]['role']}, {v.u[q]['degree']} neighbours")
+            print(f"  {CMD} hop {v.s(q)!r}   # {v.u[q]['hub_role']}, {v.u[q]['degree']} neighbours")
 
 
 def cmd_hubs(g, n=20):
     v = View(g)
-    rows = [r for r in v.u.values() if r["role"] and not r["flag"]]
+    rows = [r for r in v.u.values() if r.get("hub_role") and not r["flag"]]
     print("Hubs by role (Guimerà–Amaral: z = pull inside its community, P = spread across communities)\n")
     for role in ("connector hub", "provincial hub", "connector"):
-        sel = sorted((r for r in rows if r["role"] == role), key=lambda r: -(r["strength"] or 0))[:n]
+        sel = sorted((r for r in rows if r["hub_role"] == role), key=lambda r: -(r["strength"] or 0))[:n]
         if sel:
             print(f"{role} ({len(sel)}):")
             for r in sel:
@@ -174,7 +176,7 @@ def cmd_hubs(g, n=20):
     print("Bridges (betweenness on links of weight ≥ 1):")
     for r in sorted(rows, key=lambda r: -(r["betweenness"] or 0))[:n]:
         if r["betweenness"]:
-            print(f"  {r['betweenness']:.3f}  {v.s(r['path'])}  ({r['kind']}, {r['role']})")
+            print(f"  {r['betweenness']:.3f}  {v.s(r['path'])}  ({r['kind']}, {r['hub_role']})")
     fl = [r for r in v.u.values() if r["flag"]]
     if fl:
         print("\nBroadcasters (cite nearly everything; left out of clustering and bridges; still shown by hop):")
@@ -245,12 +247,17 @@ def cmd_report(g, n=12):
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
     print(f"cartographer report · built {m['built'][:16].replace('T', ' ')} · {m['units']} units: " +
           ", ".join(f"{k} {c}" for k, c in sorted(kinds.items(), key=lambda x: -x[1])))
+    if m.get("roles"):
+        print("roles: " + ", ".join(f"{k} {c}" for k, c in sorted(m["roles"].items(), key=lambda x: -x[1])) +
+              "  (unit = own node · part = folds into its owner · resource = data · hidden = ignored)")
     print(f"{m['top_nodes']} project-level nodes linked · {m['edges_top']} edges · {m['communities']} communities\n")
     cmd_hubs(g, n)
-    promo = sorted((r for r in v.u.values() if r["kind"] in ("component", "package") and (r["ext_in"] or 0) >= 3),
+    folded = (lambda r: r.get("role") == "part") if m.get("roles") else \
+        (lambda r: r["kind"] in ("component", "package"))
+    promo = sorted((r for r in v.u.values() if folded(r) and r["kind"] != "tool" and (r["ext_in"] or 0) >= 3),
                    key=lambda r: -r["ext_in"])[:n]
     if promo:
-        print("\nComponents cited from many other projects (sub-project, shared library or misplaced data?):")
+        print("\nParts cited from many other projects (a unit or resource of their own?):")
         for r in promo:
             print(f"  {r['ext_in']:3}  {v.s(r['path'])}  (in {v.s(r['top'])})")
     tools = [r for r in v.u.values() if r["kind"] == "tool"]
@@ -275,7 +282,9 @@ def cmd_report(g, n=12):
     if vend:
         print(f"\nVendored clones ({len(vend)}): " + ", ".join(sorted(os.path.basename(r["path"]) for r in vend)[:n]) +
               (" …" if len(vend) > n else ""))
-    iso = [r for r in v.u.values() if r["top"] == r["path"] and r["kind"] in ("project", "repo", "study")
+    unitish = (lambda r: r.get("role") == "unit") if m.get("roles") else \
+        (lambda r: r["kind"] in ("project", "repo", "study"))
+    iso = [r for r in v.u.values() if r["top"] == r["path"] and unitish(r)
            and not r["degree"] and not r["flag"]]
     if iso:
         print(f"\nProjects and studies with no links to anything else ({len(iso)}): " +

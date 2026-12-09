@@ -40,7 +40,7 @@ JUNK = {"venv", ".venv", "env", "node_modules", "__pycache__", "build", "dist", 
 WALK_SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", "site-packages"}
 SUMMARY = re.compile(r"^(readme|plan|handoff|spec|design|overview|index|report)[^/]*\.(md|markdown|rst|txt)$", re.I)
 OWN_DIRS = {"specs", "spec", "tests", "test", "scripts", "docs", "doc"}   # not src: every package has one
-PROSE_EXTS = {".md", ".markdown", ".rst", ".org"}
+PROSE_EXTS = U.DOC_EXTS                    # same as the unit detector: .html and .txt are prose
 DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[-_ ]?")
 WORD = re.compile(r"[a-z][a-z0-9]{2,}")
 STOP = set("""the and for with from that this are was were not but you your our its into over under than then
@@ -128,9 +128,12 @@ class Evidence:
         name = DATE_PREFIX.sub("", os.path.basename(path)).lower().replace("-", "_")
         if not toks:
             return None
+        # the name must open the note's subject (after an optional type prefix such as project_), so a folder
+        # called "prompts" doesn't match "feedback_..._over_prompts"
+        pat = re.compile(r"^([a-z0-9]+_)?" + re.escape(name) + r"(_|$)")
         for p in self.notes:
             stem = os.path.splitext(os.path.basename(p))[0].lower().replace("-", "_")
-            if re.search(r"(^|_)" + re.escape(name) + r"(_|$)", stem):
+            if pat.search(stem):
                 return p
         return None
 
