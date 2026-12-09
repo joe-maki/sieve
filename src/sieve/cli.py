@@ -27,7 +27,7 @@
   sieve install-skill [--project DIR] [--no-claude-md]  the skill (default ~/.claude/skills/sieve) + CLAUDE.md block
 
 Matching is by word. Give several wordings of one question: results are fused by reciprocal rank, so
-documents that several wordings agree on rise. See README.md.
+documents that several wordings agree on rise. See README.md and docs/
 """
 import argparse, collections, datetime, json, os, re, shutil, sqlite3, sys, time
 from pathlib import Path

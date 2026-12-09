@@ -1,0 +1,58 @@
+# Configuration
+
+[← README](../README.md) · `sieve init` writes a working config; everything here is optional except `roots`.
+
+`~/.config/sieve/config.json` (or `$SIEVE_CONFIG`). Only `roots` is required. Defaults:
+
+```json
+{
+  "roots": ["/Users/me/projects", "/Users/me/notes"],
+  "doc_exts": [".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org", ".yaml", ".yml", ".toml", ".json"],
+  "skip_dir_names": ["node_modules", ".git", ".hg", ".svn", ".venv", "venv", "env", "site-packages", "dist",
+                     "build", "__pycache__", ".cache", ".next", ".tox", ".mypy_cache", ".pytest_cache", "target"],
+  "skip": [],
+  "bulk_threshold": 50,
+  "max_bytes": 2000000,
+  "container_subdirs": 15,
+  "index": "~/.cache/sieve/index.sqlite"
+}
+```
+
+| key | what it does |
+|---|---|
+| `roots` | folders to index |
+| `doc_exts` | file types to index. Markdown only: `[".md", ".markdown"]` |
+| `skip_dir_names` | folder names never entered |
+| `skip` | `[{"why": "model outputs", "globs": ["/Users/me/projects/*/runs/*"], "keep_names_re": "^(README\|REPORT)[^/]*\\.md$"}]`: leave out matching paths, except file names matching `keep_names_re` |
+| `bulk_threshold` | files of one non-markdown type that make a folder a dataset |
+| `max_bytes` | larger files are skipped |
+| `container_subdirs` | a folder with more subfolders than this is a container ("Units of work" in [how-it-works.md](how-it-works.md)) |
+| `index` | the index file. `$SIEVE_INDEX` overrides it |
+| `summary_globs` | the documents people read instead of the records (notes, memory files, overviews), for `gaps`' summary check. When unset, files whose names match `summary_names_re` count |
+| `summary_names_re` | default `^(README\|INDEX\|SUMMARY\|HANDOFF\|STATUS\|OVERVIEW\|MEMORY\|NOTES\|CHANGELOG\|CLAUDE)\b`, case-insensitive |
+| `kinds` | extension lists for `doc` / `data` / `code`; a list given replaces the built-in list for that kind |
+| `status_regex` | the words that raise a ⚑ status flag |
+| `usage_log` | path of the usage log, or `false` to turn it off |
+| `usage_log_queries` | `false` keeps counts but drops wordings and shown documents from the usage log; also turns routes off |
+| `misses_log` | path of the miss log |
+| `routes`, `routes_store`, `routes_transcripts`, `routes_exclude` | see [routes.md](routes.md) |
+| `cartographer` | see [cartographer.md](cartographer.md) |
+
+## Files sieve writes
+
+All beside the index in `~/.cache/sieve/` unless configured elsewhere:
+
+| file | holds |
+|---|---|
+| `index.sqlite` | the index, including a copy of the text of every indexed document. `sieve build --full` rebuilds it |
+| `usage.jsonl` | one line per call: time, command, working folder, Claude Code session id, wordings, flags, seconds, result count, and for `find` and `wide` the documents shown with their section lines |
+| `misses.jsonl` | one line per `sieve miss`: the question, documents, reason and cause, the session's find wordings and wide runs, and per document whether it exists, is indexed, was shown, and its rank now |
+| `wide/<run>/` | one folder per wide cast: question, wordings and baseline (`run.json`), map, shelf, passages, briefs, the subagents' picks, `result.json` |
+| `routes.jsonl`, `routes.cursor.json` | see [routes.md](routes.md) |
+| `cartographer.json` | the graph, in JSON Graph Format v2: units, edges with evidence and dates, communities and roles. `sieve cartographer build` rebuilds it |
+| `runs.jsonl`, `runs.cursor.json` | script runs seen in Claude Code transcripts: which script, when, which session (never its arguments). See [cartographer.md](cartographer.md) |
+
+sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
+writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
+characters is skipped at index time, so a copy saved into an indexed folder can't turn into a document that cites
+everything.
