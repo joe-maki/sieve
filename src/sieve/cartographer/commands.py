@@ -162,6 +162,30 @@ def cmd_hop(g, arg, n=15, fine=False):
             print(f"  {CMD} hop {v.s(q)!r}   # {v.u[q]['hub_role']}, {v.u[q]['degree']} neighbours")
 
 
+def cmd_related(conn, g, wordings, n=15):
+    """Documents in other projects linked to where find's top 15 sit: one per neighbouring unit."""
+    from . import related as R
+    v = View(g)
+    seed_docs, seeds, rows = R.related(conn, g, wordings, n=n)
+    if not seed_docs:
+        print("related: find returned nothing for these wordings")
+        return
+    print("find's top 15 sit in: " + " · ".join(f"{v.s(t)} ({k})" for t, k in seeds.most_common()))
+    if not rows:
+        print("  no links out of these units (only the folder tree places them)")
+        return
+    print(f"\nLinked elsewhere, strongest link first (→ they cite it · ← it cites them):")
+    for r in rows:
+        dirs = "↔" if len(r["dirs"]) == 2 else next(iter(r["dirs"]))
+        how = f"matches your words, find rank {r['rank']}" if r["rank"] else "its summary document"
+        print(f"  {dirs} {r['score']:5.1f}  {v.s(r['unit'])}  ({v.tag(r['unit'])})")
+        print(f"           {v.s(r['doc'])}  — {how}")
+        if r["evidence"]:
+            d, line = r["evidence"][0]
+            print(f"           link e.g. {v.s(d)}:{line}")
+    print(f"\nFor one of these: {CMD} hop UNIT (its own neighbours) · sieve lineage FILE (what cites it)")
+
+
 def cmd_hubs(g, n=20):
     v = View(g)
     rows = [r for r in v.u.values() if r.get("hub_role") and not r["flag"]]

@@ -301,6 +301,23 @@ class Workspace(unittest.TestCase):
         ev = JD.Evidence(self.db, self.c)
         self.assertIsNone(ev.named_note(os.path.join(self.ws, "app/scripts")))   # generic names never match
 
+    def test_related_walks_from_find_to_linked_units(self):
+        from sieve.cartographer import related as RL
+        seed_docs, seeds, rows = RL.related(self.c, self.db, ["Builds"])
+        two, one = (os.path.join(self.ws, "lab", s) for s in ("2026-01-02-alpha-two", "2026-01-01-alpha-one"))
+        self.assertEqual(list(seeds), [two])                              # find's hit sits in alpha-two
+        by_unit = {r["unit"]: r for r in rows}
+        self.assertIn(one, by_unit)                                       # alpha-two cites alpha-one
+        self.assertEqual(by_unit[one]["doc"], os.path.join(one, "REPORT.md"))
+        self.assertEqual(by_unit[one]["dirs"], {"→"})
+        self.assertIsNone(by_unit[one]["rank"])                          # not a find hit: its summary document
+        self.assertNotIn(os.path.join(self.ws, "lib"), by_unit)            # broadcasters sit out
+        self.assertEqual(len(RL.related(self.c, self.db, ["Builds"], n=1)[2]), 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            TC.cmd_related(self.c, self.db, ["Builds"])
+        self.assertIn("alpha-one/REPORT.md", out.getvalue())
+
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)
         self.assertEqual(v.resolve("lab"), os.path.join(self.ws, "lab"))

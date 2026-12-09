@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sieve-docs"
-version = "0.5.0"
+version = "0.6.0"
 description = "Find, rank and trace the working documents your LLM projects pile up: local search with lineage, plus a Claude Code skill that sieves them for grounded findings."
 readme = "README.md"
 requires-python = ">=3.9"

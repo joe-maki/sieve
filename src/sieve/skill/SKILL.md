@@ -34,6 +34,7 @@ well and silently drops the rest. A facet nobody wrote a wording for can't be fo
 | **Before starting work**: "has this been done", planning | `find` with words for the work and for its result | the prior work found, or a stated miss |
 | **Survey**: "what do we know", "lay of the land", inventory, "pull together everything on X" | `find` once per facet (or one call with a wording per facet), then a **wide cast** (below), `lineage` on hubs, then read | which threads were read and which weren't |
 | **Audit**: "is X still true", "is this doc current" | `sieve stale` and `sieve lineage` on the document(s) | each claim set against what the disk and newer documents show |
+| **Usage or lineage**: "who else used / built on X", "what came before this", "what grew out of it" | `find`, then `sieve carto related` with the same wordings (adds other projects' documents; skim it) | the other projects found, each with the document that shows how it links, or a stated miss |
 
 **Dating a topic.** The newest document that *mentions* a topic is not the last activity *on* it: a plan can be
 quoted in a later survey while the plan's own folder hasn't changed in weeks. Date the topic by its own folder:
@@ -133,7 +134,14 @@ sieve tree FILE             # outline: section numbers, lines, titles
 sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words
 sieve stale FILE            # its claims beside the disk; newer docs in its folder and elsewhere; newer citers
 sieve gaps "w1" "w2" ... --transcript auto   # what matched but you never read; summaries missing its numbers
+sieve carto related "w1" "w2" ...   # documents in OTHER projects linked to where find's top 15 sit
 ```
+
+`related` answers what words can't: the projects that use, cite or grew out of the thing find found, even when
+they don't share its words. It is an addition to `find`, never a replacement: measured, it adds about 2–4 useful
+documents that find's top 30 missed (more on usage and lineage questions), and about 1 row in 5 is useful, so
+skim it and open only the rows whose link fits the question. It reads the graph built by `sieve carto build`
+(rerun that if the graph is old).
 
 Each result carries a tag such as `near-data · data: 2 cited, 51 beside · cited by 4`:
 - `near-data`: cites data files or sits in a folder holding them. A place to verify, not proof of correctness.

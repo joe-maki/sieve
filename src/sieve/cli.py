@@ -12,8 +12,11 @@
                                        log a document an answer missed (sieve fills in the session's finds)
   sieve cartographer build | units [PATH] [--depth N] | hop NODE [-n N] [--fine] | hubs | report | export --graphml F
                     | tools [PATH|WORDS] [--sort cited|runs|recent] | learn [--full]
+                    | related "wording" ["other wording" ...] [-n 15]
                                        a graph of projects, studies, components, notes and tools: hubs, bridges,
-                                       neighbours; learn records script runs from transcripts (metadata only)
+                                       neighbours; related = documents in other projects linked to where find's
+                                       answers sit (who else used X, what came before); learn records script runs
+                                       from transcripts (metadata only)
                                        (`carto` for short; stored as JSON Graph Format)
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
@@ -420,9 +423,10 @@ def main(argv=None):
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
     te = sp.add_parser("cartographer", aliases=["carto"],
                        help="graph of projects, studies, components, notes and tools: hubs, bridges, hops")
-    te.add_argument("action", choices=["build", "units", "hop", "hubs", "tools", "report", "export", "learn"])
-    te.add_argument("target", nargs="?", help="units: folder to start from; hop: a unit (path, id or unique part); "
-                    "tools: a unit to list the tools of, or words to match")
+    te.add_argument("action", choices=["build", "units", "hop", "hubs", "tools", "report", "export", "learn",
+                                       "related"])
+    te.add_argument("target", nargs="*", help="units: folder to start from; hop: a unit (path, id or unique part); "
+                    "tools: a unit to list the tools of, or words to match; related: one or more wordings")
     te.add_argument("--sort", choices=["cited", "runs", "recent"], default="cited", help="tools: order")
     te.add_argument("--full", action="store_true", help="learn: re-read every transcript")
     te.add_argument("-n", type=int, default=15, help="how many rows")
@@ -470,6 +474,12 @@ def main(argv=None):
             runs.learn(a.full)
             return 0
         g = TS.load()
+        if a.action == "related":
+            if not a.target:
+                raise SystemExit('cartographer related: give one or more wordings, e.g. "shared-lib" "shared lib used by"')
+            c, _ = core.connect()
+            return TC.cmd_related(c, g, a.target, a.n)
+        a.target = " ".join(a.target) if a.target else None
         if a.action == "tools":
             return TC.cmd_tools(g, a.target, a.n if a.n != 15 else 40, a.sort)
         if a.action == "units":

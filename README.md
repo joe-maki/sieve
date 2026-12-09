@@ -87,9 +87,11 @@ sieve miss --list [--days N]
 sieve cartographer build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
 sieve cartographer export --graphml FILE [--level top|unit|all]        (`sieve carto` for short)
 sieve cartographer tools [UNIT|WORDS] [--sort cited|runs|recent] | learn [--full]
+sieve cartographer related "wording" ["other wording" ...] [-n 15]
                           a graph of the projects, studies, components, notes and tools under the roots:
                           what each folder is, what links to what, hubs and bridges, which scripts are
-                          shared tools and how often they run (see Cartographer)
+                          shared tools and how often they run; related: documents in other projects
+                          linked to where find's answers sit (see Cartographer)
 sieve show FILE LINE|#N   the section holding that line, or section N
 sieve tree FILE           outline with section numbers, lines and word counts
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
@@ -288,8 +290,30 @@ their own docs or code become `component`s of the unit above. A study is a leaf:
 **Edges** are typed and carry evidence (`path:line`) and dates. `references`: a document in one unit links to a
 path in another; each citing document adds 1/√k, where k is the number of units it links to, so an index that
 links everything adds little to each edge. `related`: a `[[wiki-link]]` between notes (`-`, `_` and spaces match
-each other). `isPartOf`: the folder tree. Components roll up into their repo or project for the project-level
-graph; a rolled-up edge keeps each relation's share of its weight (`weights`).
+each other). `isPartOf`: the folder tree. The project-level graph rolls
+edges up by each folder's role (below); a rolled-up edge keeps each relation's share of its weight (`weights`).
+
+**Roles.** Each folder also gets a role, judged from evidence on disk (`role_why` lists it), which decides how it
+appears in the project-level graph:
+- `unit`: its own node: a project, a sub-project with its own marker or citers, a study, a spec;
+- `part`: folds into its owner: code, docs, task lists, run output (`out/`, `results/`, `*.d/`);
+- `resource`: its own node, marked as data: corpora, archives, kept third-party clones;
+- `hidden`: left out: environments, caches, build output, scratch.
+
+A child of a data folder is a resource unless it shows project evidence of its own (a marker, code, citers).
+
+**Related.** `sieve carto related` runs `find` on the wordings, takes the units its top 15 results sit in, and
+walks to their strongest neighbours in the project-level graph (broadcasters and hidden folders left out). For
+each neighbour it shows one document (its best match for the words, else its summary document: README,
+HANDOFF, SYNTHESIS, REPORT, PLAN … at the shallowest level) and a link that connects it. It is meant for "who
+else used or built on X" and "what came before this", whose answers sit in other projects that link to X and
+often don't share the search's words.
+
+Measured on 10 real questions (5 usage or lineage, 5 topic), each pool judged blind by two or three model judges
+with planted controls: `related` adds about 2.6 useful documents per question that find's top 30 never shows
+(3.8 on usage and lineage questions, 1.4 on topic questions), against about 0.5 from random folders in the same
+area. About 1 row in 5 is useful. It does not beat reading find's next 15 results on average; it finds different
+things. Use it after find, not instead of it.
 
 **Tools.** A script (a `.sh`, or a `.py` with a shebang or a `__main__` block) becomes its own `tool` node, under
 the unit that holds it, when any of these holds:
@@ -328,6 +352,7 @@ least 20, and at least 10 × (in-degree + 1). Broadcasters stay in the graph and
 communities, roles and bridges.
 
 ```
+sieve carto related "shared-lib" "shared lib used by"   # other projects' documents linked to find's answers
 sieve carto hop shared-lib         # neighbours, strongest first: ← cites it, → it cites; evidence and dates
 sieve carto hop app/parser         # a component: edges of its whole subtree
 sieve carto units ~/projects       # the unit tree, with why each folder got its kind
