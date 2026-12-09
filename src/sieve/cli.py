@@ -10,6 +10,8 @@
                                        what each find led to, from Claude Code transcripts (capture only)
   sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]  /  sieve miss --list
                                        log a document an answer missed (sieve fills in the session's finds)
+  sieve terrain build | units [PATH] [--depth N] | hop NODE [-n N] [--fine] | hubs | report
+                                       a graph of projects, studies, components and notes: hubs, bridges, neighbours
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
                                        one level wider for surveys: thread map → shelf → bridge wordings, each
@@ -413,6 +415,12 @@ def main(argv=None):
     ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code Stop or SessionEnd hook "
                     "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
+    te = sp.add_parser("terrain", help="graph of projects, studies, components and notes: hubs, bridges, hops")
+    te.add_argument("action", choices=["build", "units", "hop", "hubs", "report"])
+    te.add_argument("target", nargs="?", help="units: folder to start from; hop: a unit (path, id or unique part)")
+    te.add_argument("-n", type=int, default=15, help="how many rows")
+    te.add_argument("--depth", type=int, default=2, help="units: levels to show")
+    te.add_argument("--fine", action="store_true", help="hop: unit-level edges instead of project level")
     from .misses import CAUSES
     mi = sp.add_parser("miss", help="log a document an answer missed, for later test cases")
     mi.add_argument("question", nargs="?", help="the user's question, verbatim")
@@ -442,6 +450,20 @@ def main(argv=None):
         if a.action == "misses":
             return routes.misses(a.days)
         return routes.stats() if a.action == "stats" else routes.eval_(a.json)
+    if a.cmd == "terrain":                         # no usage row: terrain reads its own store
+        from .terrain import commands as TC, store as TS
+        if a.action == "build":
+            c, _ = core.connect()
+            TS.build(c)
+            return 0
+        db = TS.open_store()
+        if a.action == "units":
+            return TC.cmd_units(db, a.target, a.depth)
+        if a.action == "hop":
+            if not a.target:
+                raise SystemExit("terrain hop: name a unit (a path, an id, or a unique part of a path)")
+            return TC.cmd_hop(db, a.target, a.n, a.fine)
+        return TC.cmd_hubs(db, a.n) if a.action == "hubs" else TC.cmd_report(db, a.n)
     if a.cmd == "miss" and a.list:
         from . import misses
         return misses.listing(a.days)

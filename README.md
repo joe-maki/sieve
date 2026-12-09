@@ -84,6 +84,9 @@ sieve miss "QUESTION" --doc PATH[:LINE] [--doc ...] [--why TEXT] [--cause CAUSE]
 sieve miss --list [--days N]
                           log a document an answer missed; sieve adds the session's finds and wide runs,
                           whether the document was shown, and where find ranks it now
+sieve terrain build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
+                          a graph of the projects, studies, components and notes under the roots: what
+                          each folder is, what links to what, hubs and bridges (see Terrain)
 sieve show FILE LINE|#N   the section holding that line, or section N
 sieve tree FILE           outline with section numbers, lines and word counts
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
@@ -186,6 +189,7 @@ Example `find` result:
 | `usage_log_queries` | `false` keeps counts but drops wordings and shown documents from the usage log; also turns routes off |
 | `misses_log` | path of the miss log |
 | `routes`, `routes_store`, `routes_transcripts`, `routes_exclude` | see Routes |
+| `terrain` | see Terrain |
 
 ## Files sieve writes
 
@@ -198,6 +202,12 @@ All beside the index in `~/.cache/sieve/` unless configured elsewhere:
 | `misses.jsonl` | one line per `sieve miss`: the question, documents, reason and cause, the session's find wordings and wide runs, and per document whether it exists, is indexed, was shown, and its rank now |
 | `wide/<run>/` | one folder per wide cast: question, wordings and baseline (`run.json`), map, shelf, passages, briefs, the subagents' picks, `result.json` |
 | `routes.jsonl`, `routes.cursor.json` | see Routes |
+| `terrain.sqlite` | the terrain graph: units, edges with evidence, communities and roles. `sieve terrain build` rebuilds it |
+
+sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
+writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
+characters is skipped at index time, so a copy saved into an indexed folder can't turn into a document that cites
+everything.
 
 ## Routes
 
@@ -255,6 +265,56 @@ Claude Code's main and subagent transcripts). `routes_exclude` leaves out projec
 folder names) and sessions; `text_re` drops a whole session when it matches a user message or a tool call's input,
 for example to keep sessions that saw evaluation answers out of the evidence. Routes are off when
 `usage_log_queries` is false.
+
+## Terrain
+
+A graph of what lives under the roots, built from the disk and the index alone (no model, about seconds).
+`sieve terrain build` writes it; the other subcommands read it. It is not rebuilt automatically: rerun `build`
+after the index changes.
+
+**Units** come from folder markers. A folder with its own `.git` and local commits is a `repo`; a clone whose
+history holds no local commit is `vendored` (recorded even when `skip_dir_names` keeps it out of the index); a
+package manifest makes a `project`, or a `package` inside another unit; a folder whose subfolders are mostly
+dated is a `log` of `study` units; a folder of front-matter notes is `notes`, each file a `note`; a folder of
+data files is `data`; a root without markers is a `container` whose children are projects. Subfolders with
+their own docs or code become `component`s of the unit above. A study is a leaf: its subfolders fold into it.
+
+**Edges** are typed and carry evidence (`path:line`) and dates. `references`: a document in one unit links to a
+path in another; each citing document adds 1/√k, where k is the number of units it links to, so an index that
+links everything adds little to each edge. `related`: a `[[wiki-link]]` between notes (`-`, `_` and spaces match
+each other). `isPartOf`: the folder tree. Components roll up into their repo or project for the project-level
+graph.
+
+**Measures** on the project-level graph: Louvain communities; Guimerà–Amaral roles (`provincial hub`: the centre
+of one community; `connector hub`: a hub linked across communities; `connector`: a bridge); betweenness for
+bridges. A **broadcaster** links to nearly everything and is linked from almost nothing (an eval folder whose
+cases point all over, an index note): by default, out-degree above the mean plus 3 standard deviations, at
+least 20, and at least 10 × (in-degree + 1). Broadcasters stay in the graph and in `hop`, but sit out
+communities, roles and bridges.
+
+```
+sieve terrain hop shared-lib       # neighbours, strongest first: ← cites it, → it cites; evidence and dates
+sieve terrain hop app/parser       # a component: edges of its whole subtree
+sieve terrain units ~/projects     # the unit tree, with why each folder got its kind
+sieve terrain report               # hubs, bridges, broadcasters, components cited from many other
+                                   # projects, vendored clones, projects and studies linked to nothing
+```
+
+Configuration, every key optional:
+
+```json
+"terrain": {
+  "store": null,
+  "resolution": 1.0,
+  "broadcaster": {"auto": true, "sd": 3.0, "floor": 20, "ratio": 10},
+  "broadcasters": [],
+  "not_broadcasters": [],
+  "ignore": []
+}
+```
+
+`broadcasters` and `not_broadcasters` are globs that force or veto the flag; `ignore` (globs) leaves folders
+or files out of the graph entirely. `store` defaults to `terrain.sqlite` beside the index.
 
 ## Privacy
 

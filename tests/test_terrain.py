@@ -1,0 +1,206 @@
+"""terrain: unit detection, edges, graph measures and the commands, on a small made-up workspace.
+Run: python3 -m unittest discover tests"""
+import contextlib, io, json, os, sqlite3, sys, tempfile, unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from sieve import core  # noqa: E402
+from sieve.terrain import commands as TC, graph as G, store as TS, units as U  # noqa: E402
+
+
+def write(root, rel, text):
+    p = Path(root) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return str(p)
+
+
+def reflog(root, rel, actions):
+    lines = [f"{'0' * 40} {'1' * 40} A <a@example.com> 1700000000 +0000\t{a}: x\n" for a in actions]
+    write(root, f"{rel}/.git/logs/HEAD", "".join(lines))
+
+
+class Workspace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = os.path.realpath(cls.tmp.name)
+        ws = cls.ws = os.path.join(t, "ws")
+        reflog(ws, "app", ["commit (initial)", "commit"])
+        write(ws, "app/README.md", "# App\nUses [shared](../lib/README.md).\n")
+        write(ws, "app/packages/core/package.json", "{}")
+        write(ws, "app/docs/README.md", "# Docs\nSee ../../lab/2026-01-01-alpha-one/REPORT.md\n")
+        reflog(ws, "vendor", ["clone"])
+        write(ws, "vendor/README.md", "# someone else's code\n")
+        reflog(ws, "Clone", ["clone"])                        # skipped for indexing, still a unit
+        write(ws, "lib/pyproject.toml", "[project]\nname='lib'\n")
+        write(ws, "lib/README.md", "# Lib\n")
+        write(ws, "lab/2026-01-01-alpha-one/REPORT.md", "# Alpha one\nresult 1\n")
+        write(ws, "lab/2026-01-02-alpha-two/REPORT.md", "# Alpha two\nBuilds on ../2026-01-01-alpha-one/REPORT.md "
+                                                       "and ../../lib/README.md\n")
+        write(ws, "lab/2026-01-02-alpha-two/sub/deep/README.md", "# inside a study: not a unit\n")
+        write(ws, "lab/2026-01-03-beta/REPORT.md", "# Beta\nalone\n")
+        write(ws, "lab/2026-01-04-gamma/REPORT.md", "# Gamma\n")
+        for i in range(10):
+            stem = f"note_{i}"
+            nxt = f"note-{(i + 1) % 10}"                    # hyphen vs underscore: still the same note
+            write(ws, f"mem/{stem}.md", f"---\nname: {stem}\ndescription: d\n---\n\nsee [[{nxt}]]\n")
+        # sieve's own outputs inside a root: the index's folder holds wide's run folders
+        write(ws, "out/wide/run1/shelf.md", "# Shelf\n../../../lab/2026-01-03-beta/REPORT.md ../../../lib/README.md\n")
+        # a generated listing copied into a study: carries the marker, so it is never indexed
+        write(ws, "lab/2026-01-04-gamma/map.txt", f"# {core.GENERATED_MARK} (thread map)\n"
+                                                  "../2026-01-03-beta/REPORT.md ../../lib/README.md\n")
+        write(ws, "scratch/README.md", "# scratch\n../lab/2026-01-03-beta/REPORT.md\n")
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [ws], "index": os.path.join(ws, "out", "i.sqlite"),
+                                          "skip_dir_names": core.DEFAULTS["skip_dir_names"] + ["Clone"],
+                                          "terrain": {"ignore": [os.path.join(ws, "scratch")],
+                                                      "broadcasters": [os.path.join(ws, "lib")]}}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        cls.store = os.path.join(t, "terrain.sqlite")
+        cls.meta = TS.build(cls.c, out=cls.store, quiet=True)
+        cls.db = TS.open_store(cls.store)
+        cls.units = {r["path"]: dict(r) for r in cls.db.execute("select * from units")}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.close()
+        core.HOME = cls._home
+        core.reload()
+        cls.tmp.cleanup()
+
+    def kind(self, rel):
+        return self.units.get(os.path.join(self.ws, rel), {}).get("kind")
+
+    def test_kinds_from_markers(self):
+        self.assertEqual(self.kind(""), None)                  # the root itself is keyed without a trailing sep
+        self.assertEqual(self.units[self.ws]["kind"], "container")
+        self.assertEqual(self.kind("app"), "repo")
+        self.assertEqual(self.kind("app/packages/core"), "package")
+        self.assertEqual(self.kind("app/docs"), "component")
+        self.assertEqual(self.kind("vendor"), "vendored")
+        self.assertEqual(self.kind("Clone"), "vendored")       # kept although sieve skips it for indexing
+        self.assertEqual(self.kind("lib"), "project")
+        self.assertEqual(self.kind("lab"), "log")
+        self.assertEqual(self.kind("lab/2026-01-02-alpha-two"), "study")
+        self.assertIsNone(self.kind("lab/2026-01-02-alpha-two/sub/deep"))   # a study is a leaf
+        self.assertEqual(self.kind("mem"), "notes")
+        self.assertEqual(self.kind("mem/note_3.md"), "note")
+
+    def test_own_outputs_and_generated_files_stay_out(self):
+        docs = {r[0] for r in self.c.execute("select path from docs")}
+        self.assertFalse(any("/out/wide/" in d for d in docs))               # wide's runs folder: never indexed
+        self.assertNotIn(os.path.join(self.ws, "lab/2026-01-04-gamma/map.txt"), docs)   # marked listing
+        self.assertIn(os.path.join(self.ws, "lab/2026-01-04-gamma/REPORT.md"), docs)
+        self.assertNotIn(os.path.join(self.ws, "out/wide"), self.units)
+
+    def test_config_ignore_and_forced_broadcaster(self):
+        self.assertNotIn(os.path.join(self.ws, "scratch"), self.units)
+        ends = {x for r in self.db.execute("select src, dst from edges") for x in r}
+        self.assertFalse(any(x.startswith(os.path.join(self.ws, "scratch")) for x in ends))
+        lib = self.units[os.path.join(self.ws, "lib")]
+        self.assertEqual((lib["flag"], lib["flag_why"]), ("broadcaster", "config: terrain.broadcasters"))
+
+    def test_not_broadcasters_overrides_the_rule(self):
+        st = {"broadcaster": {"auto": True, "sd": 3.0, "floor": 20, "ratio": 10}, "broadcasters": [],
+              "not_broadcasters": ["/x/eval*"]}
+        edges = {("/x/eval", f"/x/n{i}"): {} for i in range(40)}
+        edges.update({(f"/x/n{i}", f"/x/n{i + 1}"): {} for i in range(39)})
+        self.assertEqual(TS.broadcaster_flags(st, edges, set()), {})
+        st["not_broadcasters"] = []
+        self.assertIn("auto:", TS.broadcaster_flags(st, edges, set())["/x/eval"])
+
+    def test_top_rolls_components_into_their_repo(self):
+        self.assertEqual(self.units[os.path.join(self.ws, "app/docs")]["top"], os.path.join(self.ws, "app"))
+        self.assertEqual(self.units[os.path.join(self.ws, "lib")]["top"], os.path.join(self.ws, "lib"))
+
+    def test_edges(self):
+        rows = self.db.execute("select src, dst, rel, level, evidence from edges where rel != 'isPartOf'").fetchall()
+        pairs = {(os.path.relpath(r["src"], self.ws), os.path.relpath(r["dst"], self.ws), r["level"]) for r in rows}
+        self.assertIn(("lab/2026-01-02-alpha-two", "lab/2026-01-01-alpha-one", "top"), pairs)
+        self.assertIn(("app/docs", "lab/2026-01-01-alpha-one", "unit"), pairs)
+        self.assertIn(("app", "lab/2026-01-01-alpha-one", "top"), pairs)          # rolled up from app/docs
+        self.assertIn(("mem/note_3.md", "mem/note_4.md", "unit"), pairs)          # [[note-4]] → note_4.md
+        ev = [json.loads(r["evidence"]) for r in rows if r["rel"] == "references"]
+        self.assertTrue(all(e and isinstance(e[0][1], int) for e in ev))          # path:line evidence on every edge
+
+    def test_hop_and_units_print(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            TC.cmd_hop(self.db, os.path.join(self.ws, "lab/2026-01-01-alpha-one"))
+        out = buf.getvalue()
+        self.assertIn("alpha-two", out)
+        self.assertIn("←", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            TC.cmd_units(self.db, self.ws, 1)
+            TC.cmd_report(self.db)
+        self.assertIn("vendored", buf.getvalue())
+        self.assertIn("2026-01-03-beta", buf.getvalue())                          # listed as linked to nothing
+
+    def test_resolve_prefers_exact_tail(self):
+        v = TC.View(self.db)
+        self.assertEqual(v.resolve("lab"), os.path.join(self.ws, "lab"))
+        self.assertEqual(v.resolve("alpha-one"), os.path.join(self.ws, "lab/2026-01-01-alpha-one"))
+
+
+class Measures(unittest.TestCase):
+    def cliques(self):
+        adj = {}
+
+        def link(a, b, w=1.0):
+            adj.setdefault(a, {})[b] = adj.get(a, {}).get(b, 0) + w
+            adj.setdefault(b, {})[a] = adj.get(b, {}).get(a, 0) + w
+        for grp in ("abcde", "vwxyz"):
+            for i in grp:
+                for j in grp:
+                    if i < j:
+                        link(i, j)
+        link("e", "v", 0.5)                                    # one bridge
+        return adj
+
+    def test_louvain_splits_two_cliques(self):
+        c = G.louvain(self.cliques())
+        self.assertEqual(len(set(c.values())), 2)
+        self.assertEqual(len({c[x] for x in "abcde"}), 1)
+        self.assertNotEqual(c["a"], c["z"])
+        self.assertEqual(c, G.louvain(self.cliques()))         # deterministic
+
+    def test_bridge_nodes_have_top_betweenness(self):
+        b = G.betweenness(self.cliques())
+        top2 = sorted(b, key=lambda n: -b[n])[:2]
+        self.assertEqual(set(top2), {"e", "v"})
+
+    def test_roles_participation(self):
+        adj = self.cliques()
+        r = G.roles(adj, G.louvain(adj))
+        self.assertGreater(r["e"]["p"], r["a"]["p"])
+        self.assertEqual(r["a"]["p"], 0.0)
+
+    def test_ppr_stays_near_seed(self):
+        r = G.ppr(self.cliques(), ["a"])
+        self.assertGreater(r["b"], r["z"])
+
+    def test_broadcasters(self):
+        edges = {("eval", f"n{i}"): {} for i in range(40)}
+        edges.update({(f"n{i}", f"n{i + 1}"): {} for i in range(39)})
+        edges[("n1", "eval")] = {}
+        self.assertEqual(G.broadcasters(edges), {"eval": (40, 1)})
+        self.assertEqual(G.broadcasters(edges, floor=50), {})                   # the thresholds are settings
+
+    def test_git_kind(self):
+        with tempfile.TemporaryDirectory() as t:
+            reflog(t, "own", ["clone", "pull", "commit"])
+            reflog(t, "theirs", ["clone", "pull", "checkout"])
+            write(t, "wt/.git", "gitdir: elsewhere\n")
+            self.assertEqual(U.git_kind(os.path.join(t, "own/.git"))[0], "repo")
+            self.assertEqual(U.git_kind(os.path.join(t, "theirs/.git"))[0], "vendored")
+            self.assertEqual(U.git_kind(os.path.join(t, "wt/.git"))[0], "repo")
+
+
+if __name__ == "__main__":
+    unittest.main()

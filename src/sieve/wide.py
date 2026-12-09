@@ -70,6 +70,11 @@ def threads(c):
     return out
 
 
+def _mark(what):
+    """First line of a generated listing: keeps it out of the index wherever it is copied (core.GENERATED_MARK)."""
+    return f"# {core.GENERATED_MARK} ({what} for one wide cast; not a source document)\n"
+
+
 def build_map(c, th):
     """One line per thread, newest first: folder | newest date | doc count | titles of up to 3 lead docs."""
     rows = []
@@ -170,7 +175,7 @@ def start(c, question, wordings):
     run = runs_dir() / f"{stamp}-{secrets.token_hex(2)}"
     run.mkdir(parents=True)
     th = threads(c)
-    (run / "map.txt").write_text(build_map(c, th))
+    (run / "map.txt").write_text(_mark("thread map") + build_map(c, th))
     base = [r[0] for r in core.rank_many(c, wordings)[0]][:BASE_N]
     (run / "question.txt").write_text(question.strip() + "\n")
     (run / "run.json").write_text(json.dumps({"wordings": wordings, "base": base, "started": stamp,
@@ -215,7 +220,7 @@ def shelf(c, run, meta, map_picks):
             x = _extract(best.get(p), title)
             if x:
                 out.append(x)
-    (run / "shelf.txt").write_text("\n".join(out).lstrip() + "\n")
+    (run / "shelf.txt").write_text(_mark("shelf") + "\n".join(out).lstrip() + "\n")
     (run / "shelf.idx.json").write_text(json.dumps(idx))
     (run / "brief-2-shelf.md").write_text(brief_shelf(run, (run / "question.txt").read_text().strip()))
     print(f"shelf: {len(picked)} threads, {n} documents listed"
@@ -263,7 +268,7 @@ def passages(c, run, meta, map_picks, shelf_picks):
             out.append(f"--- {tilde(p)}:{line}  [{' › '.join(x for x in (crumb, ttl) if x)}]\n{text}")
         else:
             out.append(f"--- {tilde(p)}  [{_title(c, p)}]")
-    (run / "passages.txt").write_text("\n".join(out) + "\n")
+    (run / "passages.txt").write_text(_mark("passages") + "\n".join(out) + "\n")
     (run / "brief-3-bridges.md").write_text(brief_bridges(run, (run / "question.txt").read_text().strip()))
     print(f"passages: {len(out)} documents (find's top {len(base)} + {len(out) - len(base)} more from the shelf)")
     _say_next(run, "brief-3-bridges.md")
