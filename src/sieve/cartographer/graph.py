@@ -118,7 +118,7 @@ def wiki_edges(units):
 def broadcasters(edges, floor=20, ratio=10, sd=3.0):
     """Senders that cite nearly everything and are cited by almost nothing: eval folders, indexes, registries.
     Out-degree above mean + `sd` standard deviations (and at least `floor`), and at least `ratio` times (in-degree
-    + 1). Returns {unit: (out-degree, in-degree)}. The thresholds come from the config (terrain.broadcaster). They stay in
+    + 1). Returns {unit: (out-degree, in-degree)}. The thresholds come from the config (cartographer.broadcaster). They stay in
     the graph but sit out clustering and betweenness, as architecture recovery sets aside omnipresent modules
     (Müller et al. 1993) before clustering."""
     out, inn = collections.Counter(), collections.Counter()

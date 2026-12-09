@@ -84,9 +84,10 @@ sieve miss "QUESTION" --doc PATH[:LINE] [--doc ...] [--why TEXT] [--cause CAUSE]
 sieve miss --list [--days N]
                           log a document an answer missed; sieve adds the session's finds and wide runs,
                           whether the document was shown, and where find ranks it now
-sieve terrain build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
+sieve cartographer build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
+sieve cartographer export --graphml FILE [--level top|unit|all]        (`sieve carto` for short)
                           a graph of the projects, studies, components and notes under the roots: what
-                          each folder is, what links to what, hubs and bridges (see Terrain)
+                          each folder is, what links to what, hubs and bridges (see Cartographer)
 sieve show FILE LINE|#N   the section holding that line, or section N
 sieve tree FILE           outline with section numbers, lines and word counts
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
@@ -189,7 +190,7 @@ Example `find` result:
 | `usage_log_queries` | `false` keeps counts but drops wordings and shown documents from the usage log; also turns routes off |
 | `misses_log` | path of the miss log |
 | `routes`, `routes_store`, `routes_transcripts`, `routes_exclude` | see Routes |
-| `terrain` | see Terrain |
+| `cartographer` | see Cartographer |
 
 ## Files sieve writes
 
@@ -202,7 +203,7 @@ All beside the index in `~/.cache/sieve/` unless configured elsewhere:
 | `misses.jsonl` | one line per `sieve miss`: the question, documents, reason and cause, the session's find wordings and wide runs, and per document whether it exists, is indexed, was shown, and its rank now |
 | `wide/<run>/` | one folder per wide cast: question, wordings and baseline (`run.json`), map, shelf, passages, briefs, the subagents' picks, `result.json` |
 | `routes.jsonl`, `routes.cursor.json` | see Routes |
-| `terrain.sqlite` | the terrain graph: units, edges with evidence, communities and roles. `sieve terrain build` rebuilds it |
+| `cartographer.json` | the graph, in JSON Graph Format v2: units, edges with evidence and dates, communities and roles. `sieve cartographer build` rebuilds it |
 
 sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
 writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
@@ -266,11 +267,13 @@ folder names) and sessions; `text_re` drops a whole session when it matches a us
 for example to keep sessions that saw evaluation answers out of the evidence. Routes are off when
 `usage_log_queries` is false.
 
-## Terrain
+## Cartographer
 
 A graph of what lives under the roots, built from the disk and the index alone (no model, about seconds).
-`sieve terrain build` writes it; the other subcommands read it. It is not rebuilt automatically: rerun `build`
-after the index changes.
+`sieve cartographer build` writes it as a [JSON Graph Format v2](https://jsongraphformat.info/) file
+(`cartographer.json`, beside the index); the other subcommands read it, and any JGF reader can too.
+`export --graphml FILE` writes GraphML for viewers such as Gephi, yEd and Cytoscape. It is not rebuilt
+automatically: rerun `build` after the index changes.
 
 **Units** come from folder markers. A folder with its own `.git` and local commits is a `repo`; a clone whose
 history holds no local commit is `vendored` (recorded even when `skip_dir_names` keeps it out of the index); a
@@ -293,17 +296,17 @@ least 20, and at least 10 × (in-degree + 1). Broadcasters stay in the graph and
 communities, roles and bridges.
 
 ```
-sieve terrain hop shared-lib       # neighbours, strongest first: ← cites it, → it cites; evidence and dates
-sieve terrain hop app/parser       # a component: edges of its whole subtree
-sieve terrain units ~/projects     # the unit tree, with why each folder got its kind
-sieve terrain report               # hubs, bridges, broadcasters, components cited from many other
+sieve carto hop shared-lib         # neighbours, strongest first: ← cites it, → it cites; evidence and dates
+sieve carto hop app/parser         # a component: edges of its whole subtree
+sieve carto units ~/projects       # the unit tree, with why each folder got its kind
+sieve carto report                 # hubs, bridges, broadcasters, components cited from many other
                                    # projects, vendored clones, projects and studies linked to nothing
 ```
 
 Configuration, every key optional:
 
 ```json
-"terrain": {
+"cartographer": {
   "store": null,
   "resolution": 1.0,
   "broadcaster": {"auto": true, "sd": 3.0, "floor": 20, "ratio": 10},
@@ -314,7 +317,7 @@ Configuration, every key optional:
 ```
 
 `broadcasters` and `not_broadcasters` are globs that force or veto the flag; `ignore` (globs) leaves folders
-or files out of the graph entirely. `store` defaults to `terrain.sqlite` beside the index.
+or files out of the graph entirely. `store` defaults to `cartographer.json` beside the index.
 
 ## Privacy
 

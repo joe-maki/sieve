@@ -50,7 +50,7 @@ STATUS_DEFAULT = (r"\b(supersed\w*|deprecat\w*|obsolete|retired|retract\w*|inval
                   r"no longer (?:valid|true|current|used|holds)|do not use|don't use|out of date)\b")
 
 
-# Files sieve writes that list or link nearly everything (wide's map, shelf, passages; terrain exports) begin with
+# Files sieve writes that list or link nearly everything (wide's map, shelf, passages; cartographer's graph and exports) begin with
 # this marker. Wherever such a file ends up (copied into a research folder, say), it is not indexed, so it can't
 # turn into a document that cites everything.
 GENERATED_MARK = "sieve:generated"
@@ -59,7 +59,7 @@ GENERATED_MARK = "sieve:generated"
 def own_outputs():
     """(folders, files) sieve itself writes, wherever the config puts them: never indexed or graphed."""
     from . import misses, routes, usage, wide
-    from .terrain import store as tstore
+    from .cartographer import store as tstore
     rs = routes.store_path()
     files = {str(CFG.index), str(usage.log_path()), str(misses.log_path()), str(rs), str(routes.cursor_path(rs)),
              str(tstore.store_path())}

@@ -1,4 +1,4 @@
-"""terrain: a graph of the projects, studies, components and notes under sieve's roots.
+"""cartographer: a graph of the projects, studies, components and notes under sieve's roots.
 
 Wave 0 is deterministic: folder markers decide the units (repo, vendored clone, package, dated study, container,
 notes), sieve's link table and wiki-links give the edges, and plain graph measures (communities, hub roles,

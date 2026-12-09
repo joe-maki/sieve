@@ -1,7 +1,7 @@
-"""terrain's part of sieve's config file: a "terrain" object, every key optional.
+"""cartographer's part of sieve's config file: a "cartographer" object, every key optional.
 
-    "terrain": {
-      "store": null,                   // default: terrain.sqlite beside the index
+    "cartographer": {
+      "store": null,                   // default: cartographer.json beside the index
       "resolution": 1.0,               // Louvain resolution for communities
       "broadcaster": {"auto": true, "sd": 3.0, "floor": 20, "ratio": 10},
       "broadcasters": [],              // globs: always treat these units as broadcasters
@@ -28,7 +28,7 @@ DEFAULTS = {
 
 
 def get():
-    user = core.CFG.data.get("terrain") or {}
+    user = core.CFG.data.get("cartographer") or {}
     out = {**DEFAULTS, **user}
     out["broadcaster"] = {**DEFAULTS["broadcaster"], **(user.get("broadcaster") or {})}
     for k in ("broadcasters", "not_broadcasters", "ignore"):

@@ -1,22 +1,23 @@
-"""`sieve terrain …` subcommands: build, units, hop, hubs, report."""
-import datetime, json, os
+"""`sieve cartographer …` subcommands: build, units, hop, hubs, report, export."""
+import os
 
 from . import store as S
 
 ROLE_MARK = {"connector hub": "★ connector hub", "provincial hub": "★ hub", "connector": "⇄ bridge"}
+CMD = "sieve cartographer"
 
 
 def _day(t):
-    return datetime.date.fromtimestamp(t).isoformat() if t else "—"
+    return t[:10] if t else "—"
 
 
 class View:
-    """Read side of the store, with path shortening relative to the roots' common folder."""
+    """The loaded graph, with path shortening relative to the roots' common folder."""
 
-    def __init__(self, db):
-        self.db = db
-        self.u = {r["path"]: dict(r) for r in db.execute("select * from units")}
-        roots = json.loads(db.execute("select value from meta where key='roots'").fetchone()[0])
+    def __init__(self, g):
+        self.g = g
+        self.u = g.nodes
+        roots = g.meta.get("roots") or []
         common = os.path.commonpath(roots) if roots else ""
         self.base = common + os.sep if common and common != os.sep else ""
 
@@ -47,9 +48,9 @@ class View:
         if len(hits) == 1:
             return hits[0]
         if not hits:
-            raise SystemExit(f"terrain: nothing matches {arg!r}")
+            raise SystemExit(f"cartographer: nothing matches {arg!r}")
         best = sorted(hits, key=lambda p: (len(p), p))
-        raise SystemExit("terrain: several units match; give more of the path:\n  " +
+        raise SystemExit("cartographer: several units match; give more of the path:\n  " +
                          "\n  ".join(self.s(p) for p in best[:12]))
 
     def tag(self, p):
@@ -63,14 +64,21 @@ class View:
             bits.append(f"{r['docs']} docs, last {_day(r['last'])}")
         return " · ".join(bits)
 
+    def edges(self, p, level):
+        """Edges in and out of p; at unit level, of p's whole subtree (edges inside the subtree dropped)."""
+        if level == "top":
+            return self.g.out[("top", p)], self.g.inn[("top", p)]
+        sub = p + os.sep
+        inside = lambda x: x == p or x.startswith(sub)
+        keys = [q for q in self.u if inside(q)]
+        out = [e for q in keys for e in self.g.out[("unit", q)] if not inside(e["target"])]
+        inn = [e for q in keys for e in self.g.inn[("unit", q)] if not inside(e["source"])]
+        return out, inn
 
-def cmd_units(db, path=None, depth=2):
-    v = View(db)
-    if path:
-        start = v.resolve(path)
-        roots = [start]
-    else:
-        roots = sorted(p for p, r in v.u.items() if r["parent"] is None)
+
+def cmd_units(g, path=None, depth=2):
+    v = View(g)
+    roots = [v.resolve(path)] if path else sorted(p for p, r in v.u.items() if r["parent"] is None)
     kids = {}
     for p, r in v.u.items():
         kids.setdefault(r["parent"], []).append(p)
@@ -94,23 +102,8 @@ def cmd_units(db, path=None, depth=2):
         walk(p, 0)
 
 
-def _edges(db, p, level):
-    """Edges in and out of p; at unit level, of p's whole subtree (edges inside the subtree dropped)."""
-    if level == "top":
-        out = db.execute("select * from edges where level='top' and src=?", (p,)).fetchall()
-        inn = db.execute("select * from edges where level='top' and dst=?", (p,)).fetchall()
-        return out, inn
-    sub = p + os.sep
-    inside = lambda x: x == p or x.startswith(sub)
-    q = "select * from edges where level='unit' and rel!='isPartOf' and ({0} = ? or {0} like ? escape '\\')"
-    like = sub.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    out = [e for e in db.execute(q.format("src"), (p, like)) if not inside(e["dst"])]
-    inn = [e for e in db.execute(q.format("dst"), (p, like)) if not inside(e["src"])]
-    return out, inn
-
-
-def cmd_hop(db, arg, n=15, fine=False):
-    v = View(db)
+def cmd_hop(g, arg, n=15, fine=False):
+    v = View(g)
     p = v.resolve(arg)
     r = v.u[p]
     level = "unit" if fine or r["top"] != p else "top"
@@ -120,18 +113,18 @@ def cmd_hop(db, arg, n=15, fine=False):
     if r["role"]:
         print(f"  role: {r['role']} · community {r['community']} · z {r['z']:.1f} · participation {r['p']:.2f}"
               f" · {r['degree']} neighbours")
-    out, inn = _edges(db, p, level)
+    out, inn = v.edges(p, level)
     nb = {}
     for e, d in [(e, "→") for e in out] + [(e, "←") for e in inn]:
-        q = e["dst"] if d == "→" else e["src"]
-        x = nb.setdefault(q, {"w": 0.0, "dirs": set(), "docs": 0, "last": None, "ev": [], "rel": set()})
-        x["w"] += e["weight"]
+        q = e["target"] if d == "→" else e["source"]
+        m = e["metadata"]
+        x = nb.setdefault(q, {"w": 0.0, "dirs": set(), "docs": 0, "last": None, "ev": []})
+        x["w"] += m["weight"]
         x["dirs"].add(d)
-        x["docs"] += e["n_docs"]
-        x["rel"].update(e["rel"].split(","))
-        if e["last"]:
-            x["last"] = max(x["last"] or 0, e["last"])
-        x["ev"] += json.loads(e["evidence"])
+        x["docs"] += m["docs"]
+        if m["last"]:
+            x["last"] = max(x["last"] or "", m["last"])
+        x["ev"] += m["evidence"]
     if not nb:
         print("  no links in or out (only the folder tree places it)")
         return
@@ -153,11 +146,11 @@ def cmd_hop(db, arg, n=15, fine=False):
     if hubs:
         print("\nNext hops worth taking (hubs and bridges among the neighbours):")
         for q in hubs:
-            print(f"  sieve terrain hop {v.s(q)!r}   # {v.u[q]['role']}, {v.u[q]['degree']} neighbours")
+            print(f"  {CMD} hop {v.s(q)!r}   # {v.u[q]['role']}, {v.u[q]['degree']} neighbours")
 
 
-def cmd_hubs(db, n=20):
-    v = View(db)
+def cmd_hubs(g, n=20):
+    v = View(g)
     rows = [r for r in v.u.values() if r["role"] and not r["flag"]]
     print("Hubs by role (Guimerà–Amaral: z = pull inside its community, P = spread across communities)\n")
     for role in ("connector hub", "provincial hub", "connector"):
@@ -168,28 +161,28 @@ def cmd_hubs(db, n=20):
                 print(f"  {v.s(r['path'])}  ({r['kind']}) · {r['degree']} neighbours · z {r['z']:.1f} · P {r['p']:.2f}")
             print()
     print("Bridges (betweenness on links of weight ≥ 1):")
-    for r in sorted(rows, key=lambda r: -(r["btw"] or 0))[:n]:
-        if r["btw"]:
-            print(f"  {r['btw']:.3f}  {v.s(r['path'])}  ({r['kind']}, {r['role']})")
+    for r in sorted(rows, key=lambda r: -(r["betweenness"] or 0))[:n]:
+        if r["betweenness"]:
+            print(f"  {r['betweenness']:.3f}  {v.s(r['path'])}  ({r['kind']}, {r['role']})")
     fl = [r for r in v.u.values() if r["flag"]]
     if fl:
         print("\nBroadcasters (cite nearly everything; left out of clustering and bridges; still shown by hop):")
         for r in fl:
             print(f"  {v.s(r['path'])}  ({r['kind']}) · {r['flag_why']}")
-        print("  Override in the config: terrain.not_broadcasters / terrain.broadcasters (globs), or tune "
-              "terrain.broadcaster {sd, floor, ratio}.")
+        print("  Override in the config: cartographer.not_broadcasters / cartographer.broadcasters (globs), or tune "
+              "cartographer.broadcaster {sd, floor, ratio}.")
 
 
-def cmd_report(db, n=12):
-    v = View(db)
-    meta = {k: json.loads(x) for k, x in db.execute("select key, value from meta")}
+def cmd_report(g, n=12):
+    v = View(g)
+    m = g.meta
     kinds = {}
     for r in v.u.values():
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
-    print(f"terrain report · built {datetime.datetime.fromtimestamp(meta['built']):%Y-%m-%d %H:%M} · "
-          f"{meta['units']} units: " + ", ".join(f"{k} {c}" for k, c in sorted(kinds.items(), key=lambda x: -x[1])))
-    print(f"{meta['top_nodes']} project-level nodes linked · {meta['edges_top']} edges · {meta['communities']} communities\n")
-    cmd_hubs(db, n)
+    print(f"cartographer report · built {m['built'][:16].replace('T', ' ')} · {m['units']} units: " +
+          ", ".join(f"{k} {c}" for k, c in sorted(kinds.items(), key=lambda x: -x[1])))
+    print(f"{m['top_nodes']} project-level nodes linked · {m['edges_top']} edges · {m['communities']} communities\n")
+    cmd_hubs(g, n)
     promo = sorted((r for r in v.u.values() if r["kind"] in ("component", "package") and (r["ext_in"] or 0) >= 3),
                    key=lambda r: -r["ext_in"])[:n]
     if promo:

@@ -1,11 +1,11 @@
-"""terrain: unit detection, edges, graph measures and the commands, on a small made-up workspace.
+"""cartographer: unit detection, edges, graph measures and the commands, on a small made-up workspace.
 Run: python3 -m unittest discover tests"""
 import contextlib, io, json, os, sqlite3, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from sieve import core  # noqa: E402
-from sieve.terrain import commands as TC, graph as G, store as TS, units as U  # noqa: E402
+from sieve.cartographer import commands as TC, export as X, graph as G, store as TS, units as U  # noqa: E402
 
 
 def write(root, rel, text):
@@ -54,21 +54,20 @@ class Workspace(unittest.TestCase):
         cfgp = os.path.join(t, "config.json")
         Path(cfgp).write_text(json.dumps({"roots": [ws], "index": os.path.join(ws, "out", "i.sqlite"),
                                           "skip_dir_names": core.DEFAULTS["skip_dir_names"] + ["Clone"],
-                                          "terrain": {"ignore": [os.path.join(ws, "scratch")],
+                                          "cartographer": {"ignore": [os.path.join(ws, "scratch")],
                                                       "broadcasters": [os.path.join(ws, "lib")]}}))
         cls._home = core.HOME
         core.HOME = t
         core.reload(cfgp)
         cls.c, _ = core.connect()
         core.build(cls.c, verbose=False)
-        cls.store = os.path.join(t, "terrain.sqlite")
+        cls.store = os.path.join(t, "cartographer.json")
         cls.meta = TS.build(cls.c, out=cls.store, quiet=True)
-        cls.db = TS.open_store(cls.store)
-        cls.units = {r["path"]: dict(r) for r in cls.db.execute("select * from units")}
+        cls.db = TS.load(cls.store)
+        cls.units = cls.db.nodes
 
     @classmethod
     def tearDownClass(cls):
-        cls.db.close()
         core.HOME = cls._home
         core.reload()
         cls.tmp.cleanup()
@@ -100,10 +99,10 @@ class Workspace(unittest.TestCase):
 
     def test_config_ignore_and_forced_broadcaster(self):
         self.assertNotIn(os.path.join(self.ws, "scratch"), self.units)
-        ends = {x for r in self.db.execute("select src, dst from edges") for x in r}
+        ends = {x for e in self.db.edges for x in (e["source"], e["target"])}
         self.assertFalse(any(x.startswith(os.path.join(self.ws, "scratch")) for x in ends))
         lib = self.units[os.path.join(self.ws, "lib")]
-        self.assertEqual((lib["flag"], lib["flag_why"]), ("broadcaster", "config: terrain.broadcasters"))
+        self.assertEqual((lib["flag"], lib["flag_why"]), ("broadcaster", "config: cartographer.broadcasters"))
 
     def test_not_broadcasters_overrides_the_rule(self):
         st = {"broadcaster": {"auto": True, "sd": 3.0, "floor": 20, "ratio": 10}, "broadcasters": [],
@@ -119,13 +118,14 @@ class Workspace(unittest.TestCase):
         self.assertEqual(self.units[os.path.join(self.ws, "lib")]["top"], os.path.join(self.ws, "lib"))
 
     def test_edges(self):
-        rows = self.db.execute("select src, dst, rel, level, evidence from edges where rel != 'isPartOf'").fetchall()
-        pairs = {(os.path.relpath(r["src"], self.ws), os.path.relpath(r["dst"], self.ws), r["level"]) for r in rows}
+        rows = [e for e in self.db.edges if e["relation"] != "isPartOf"]
+        pairs = {(os.path.relpath(e["source"], self.ws), os.path.relpath(e["target"], self.ws), e["metadata"]["level"])
+                 for e in rows}
         self.assertIn(("lab/2026-01-02-alpha-two", "lab/2026-01-01-alpha-one", "top"), pairs)
         self.assertIn(("app/docs", "lab/2026-01-01-alpha-one", "unit"), pairs)
         self.assertIn(("app", "lab/2026-01-01-alpha-one", "top"), pairs)          # rolled up from app/docs
         self.assertIn(("mem/note_3.md", "mem/note_4.md", "unit"), pairs)          # [[note-4]] → note_4.md
-        ev = [json.loads(r["evidence"]) for r in rows if r["rel"] == "references"]
+        ev = [e["metadata"]["evidence"] for e in rows if e["relation"] == "references"]
         self.assertTrue(all(e and isinstance(e[0][1], int) for e in ev))          # path:line evidence on every edge
 
     def test_hop_and_units_print(self):
@@ -141,6 +141,33 @@ class Workspace(unittest.TestCase):
             TC.cmd_report(self.db)
         self.assertIn("vendored", buf.getvalue())
         self.assertIn("2026-01-03-beta", buf.getvalue())                          # listed as linked to nothing
+
+    def test_file_is_json_graph_format(self):
+        with open(self.store) as fh:
+            head = fh.read(300)
+            fh.seek(0)
+            doc = json.load(fh)
+        self.assertIn(core.GENERATED_MARK, head)                                  # never indexed if copied
+        g = doc["graph"]
+        self.assertTrue(g["directed"])
+        self.assertIsInstance(g["nodes"], dict)                                   # JGF v2: nodes keyed by id
+        e = g["edges"][0]
+        self.assertTrue({"source", "target", "relation", "metadata"} <= set(e))
+        self.assertTrue(all(x["source"] in g["nodes"] and x["target"] in g["nodes"] for x in g["edges"]))
+
+    def test_graphml_export(self):
+        import xml.etree.ElementTree as ET
+        out = os.path.join(os.path.dirname(self.store), "g.graphml")
+        n, m = X.graphml(self.db, out, "top")
+        ns = {"g": "http://graphml.graphdrawing.org/xmlns"}
+        root = ET.parse(out).getroot()
+        self.assertEqual(len(root.findall(".//g:node", ns)), n)
+        self.assertEqual(len(root.findall(".//g:edge", ns)), m)
+        self.assertGreater(m, 0)
+        with open(out) as fh:
+            self.assertIn(core.GENERATED_MARK, fh.read(300))
+        n2, m2 = X.graphml(self.db, out, "all")
+        self.assertGreater(m2, m)                                                 # adds unit edges and isPartOf
 
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)
