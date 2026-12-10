@@ -16,7 +16,8 @@ sieve gaps "w1" "w2" ... --transcript auto
      -n 25  --pool 60  --seen PATH[:A-B] ...  --in PATH_PART  --since YYYY-MM-DD  --data  --json FILE
                           matching sections the agent never read (from what its tool calls returned),
                           documents it opened but mostly skipped, and sections whose numbers no summary
-                          carries or carries differently
+                          carries or carries differently. `auto` = the session's or subagent's transcript
+                          that records this very call as running; if none does, nothing counts as read
 sieve wide "QUESTION" -w "w1" "w2" ...   then   sieve wide --next RUN   (after each subagent)
                           one level wider for surveys: a thread map, a shelf of documents in the picked
                           threads, and bridge wordings; a cheap subagent makes each choice

@@ -202,7 +202,9 @@ Logged misses are the test cases every later change to sieve is measured on; an 
    read in its source. It reads what your tool calls returned this session and lists, in a few seconds:
    matching sections you never read, documents you opened but mostly skipped, and sections whose numbers no
    summary carries or that a summary states differently. Open only the unread sections that bear on the question.
-   Without a transcript (another tool, or a subagent), pass what you read with `--seen PATH` or `PATH:A-B`.
+   `auto` reads the transcript (yours, in a subagent too) that records this very call. When it prints
+   `transcript not confirmed`, or without a transcript (another tool), pass what you read with `--seen PATH` or
+   `PATH:A-B`. Give the wordings literally, not through shell variables, so the call can be confirmed.
 2. **A pointer can lead to an older document.** Before quoting a count or status from a document a check pointed
    you to, compare its date with what you already have; keep the newer source.
 3. **Check the answer against step 1:** every part of the question answered, every facet searched or stated as

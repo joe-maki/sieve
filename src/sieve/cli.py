@@ -396,8 +396,8 @@ def main(argv=None):
     g.add_argument("queries", nargs="+"); g.add_argument("-n", type=int, default=25)
     g.add_argument("--pool", type=int, default=60, help="top sections to check (default 60)")
     g.add_argument("--seen", nargs="*", default=[], help="PATH or PATH:A-B already read")
-    g.add_argument("--transcript", help="a Claude Code transcript (.jsonl), or `auto` for this folder's live session: "
-                   "what its tool calls returned counts as read")
+    g.add_argument("--transcript", help="a Claude Code transcript (.jsonl), or `auto` for the session's or subagent's "
+                   "transcript that records this very call: what its tool calls returned counts as read")
     g.add_argument("--in", dest="within", default=""); g.add_argument("--since")
     g.add_argument("--json", help="also write the result as JSON to this file")
     g.add_argument("--data", action="store_true", help="include data files (JSON, YAML, text records)")
@@ -455,6 +455,7 @@ def main(argv=None):
     k.add_argument("--no-claude-md", action="store_true",
                    help="don't add the block to .claude/CLAUDE.md that tells Claude when to load the skill")
     a = ap.parse_args(argv)
+    a.argv = sys.argv[1:] if argv is None else list(argv)      # gaps --transcript auto looks for this very call
     if a.cmd == "install-skill":                   # its exit code matters (installers, scripts)
         return cmd_install_skill(a)
     if a.cmd == "usage":
@@ -568,14 +569,20 @@ def _dispatch(a):
         cmd_stale(c, os.path.abspath(os.path.expanduser(a.file)))
     elif a.cmd == "gaps":
         from . import gaps as G
-        tr = G.auto_transcript() if a.transcript == "auto" else a.transcript
+        tr = a.transcript
         if a.transcript == "auto":
-            print(f"[gaps] transcript: {tr or 'none found for this folder'}", file=sys.stderr)
+            tr, why = G.auto_transcript(a.argv)
+            if tr:
+                print(f"[gaps] transcript: {tr}", file=sys.stderr)
+            else:                     # fail closed: nothing counts as seen, so nothing is wrongly cleared
+                print(f"transcript not confirmed: {why}; pass --seen or --transcript PATH")
         seen_text = G.seen_from_transcript(os.path.expanduser(tr)) if tr else set()
         res = G.gaps(c, a.queries, seen_text, G.parse_seen_args(a.seen), a.n, a.within, a.since, a.pool, a.data)
         G.render(res, a.n)
         st = collections.Counter(x["state"] for x in res["sections"])
         out = {"results": st["unseen"] + st["glimpsed"], "seen": st["seen"], "transcript_found": bool(tr)}
+        if a.transcript == "auto" and not tr:
+            out["transcript_note"] = why
         if a.json:
             Path(a.json).expanduser().write_text(json.dumps(res, indent=1))
     return out

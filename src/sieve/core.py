@@ -176,10 +176,55 @@ def candidates(skipped):
                 yield p, st
 
 
-def build(c, full=False, verbose=True):
-    """Bring the index up to date: new and changed documents are (re)read, removed ones dropped."""
+REFRESH_WAIT = 10.0        # seconds a query waits for another process's refresh before using the index as it is
+
+
+def _index_lock(wait):
+    """An exclusive flock beside the index, so one process refreshes at a time. Returns the open lock file,
+    None where locks aren't available, or False when another process still holds it after `wait` seconds
+    (None = wait as long as it takes)."""
+    try:
+        import fcntl
+        fh = open(str(CFG.index) + ".lock", "a")
+    except (ImportError, OSError):
+        return None
+    deadline = None if wait is None else time.time() + wait
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if deadline is not None and time.time() >= deadline:
+                fh.close()
+                return False
+            time.sleep(0.05)
+
+
+def build(c, full=False, verbose=True, wait=None):
+    """Bring the index up to date: new and changed documents are (re)read, removed ones dropped. One process at
+    a time (a lock file beside the index), in one write transaction that reads the index's state inside it, so a
+    reader sees the index before or after, never half-refreshed. Returns False, doing nothing, when another
+    process holds the lock past `wait` seconds."""
     if not CFG.roots:
         raise SystemExit(f"sieve: no roots configured. Run `sieve init FOLDER ...` (config: {CFG.path}).")
+    lock = _index_lock(wait)
+    if lock is False:
+        return False
+    try:
+        if c.in_transaction:
+            c.commit()
+        c.execute("begin immediate")          # the write lock first: `have` below can't go stale under us
+        _build(c, full, verbose)
+    except BaseException:
+        if c.in_transaction:
+            c.rollback()
+        raise
+    finally:
+        if lock:
+            lock.close()                      # closing releases the flock
+
+
+def _build(c, full, verbose):
     t, skipped, seen, changed = time.time(), collections.Counter(), set(), 0
     have = {p: (i, m, s) for i, p, m, s in c.execute("select id,path,mtime,size from docs")}
     for p, st in candidates(skipped):
@@ -227,8 +272,10 @@ def refresh(c, writable):
               file=sys.stderr)
     else:
         try:
-            build(c, verbose=False)
-        except sqlite3.OperationalError as e:
+            if build(c, verbose=False, wait=REFRESH_WAIT) is False:
+                print("[index] another sieve is refreshing the index; using it as it is (newest changes may be "
+                      "missing)", file=sys.stderr)
+        except sqlite3.DatabaseError as e:
             print(f"warning: index not refreshed ({e}); results may be stale", file=sys.stderr)
     load_docs(c)
 
@@ -466,7 +513,7 @@ def rank(c, query, within="", since=None, all_terms=False):
         "s.id-(select min(id) from secs where doc=s.doc)+1 "
         "from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
         "where fts match ? and d.path like ? and d.mtime>=? "
-        f"order by bm25(fts,{','.join(map(str, BM25_W))}) limit {SECTION_CAP}",
+        f"order by bm25(fts,{','.join(map(str, BM25_W))}), d.path, s.line limit {SECTION_CAP}",  # ties: stable
         (q, f"%{within}%", float(since))).fetchall()
     docs, shas = collections.OrderedDict(), set()
     for path, mt, sha, crumb, title, line, snip, num in rows:

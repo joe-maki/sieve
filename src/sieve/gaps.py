@@ -11,7 +11,7 @@ seconds. Two checks per matching section:
 
 Retrieval only: string matching over files. A hit is a pointer for the agent to open, not a verdict.
 """
-import collections, datetime, fnmatch, glob, json, os, re, time
+import collections, datetime, fnmatch, glob, json, os, re, shlex, time
 from pathlib import Path
 
 from . import core
@@ -63,18 +63,124 @@ def seen_from_transcript(path):
     return out
 
 
-def auto_transcript(cwd=None):
-    """This Claude Code session's transcript: by CLAUDE_CODE_SESSION_ID when set, else the newest transcript for
-    this working folder (the live session writes it last). None if neither exists."""
+TAIL_BYTES = 1 << 20        # the running call was written moments ago: it sits near the end of its transcript
+FOLDER_HOURS = 24          # without a session id, transcripts touched this recently are candidates
+
+
+def _projects_dir():
+    return Path.home() / ".claude" / "projects"
+
+
+def _session_files(main):
+    """A session's own transcript and its subagents' (Claude Code keeps those in <session>/subagents/)."""
+    main = Path(main)
+    return [main] + sorted(main.with_suffix("").joinpath("subagents").rglob("*.jsonl"))
+
+
+def _running_commands(path):
+    """Shell commands of tool calls this transcript records with no result yet: the calls running now. Claude
+    Code writes a tool_use record before it runs the tool, so a running `sieve gaps` finds its own call."""
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - TAIL_BYTES))
+            data = fh.read()
+    except OSError:
+        return []
+    if b"gaps" not in data:
+        return []
+    calls, done = {}, set()
+    for raw in data.decode("utf-8", "replace").splitlines():
+        if '"tool_' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue                                      # incl. a line cut by the tail
+        msg = d.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and d.get("type") == "assistant":
+                cmd = (b.get("input") or {}).get("command")
+                if isinstance(cmd, str):
+                    calls[b.get("id")] = cmd
+            elif b.get("type") == "tool_result":
+                done.add(b.get("tool_use_id"))
+    return [cmd for i, cmd in calls.items() if i not in done]
+
+
+def _tokens(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    return list(lex)
+
+
+def runs_this(cmd, argv):
+    """Does this shell command run `sieve gaps` with exactly these arguments (argv from `gaps` on)?"""
+    want = list(argv)
+    n = len(want)
+    for text in [cmd] + cmd.splitlines():                 # a heredoc or stray quote can spoil the whole command
+        try:
+            toks = _tokens(text)
+        except ValueError:
+            continue
+        for i in range(1, len(toks) - n + 1):
+            if os.path.basename(toks[i - 1]) != "sieve":
+                continue
+            if all(t == w or os.path.expanduser(os.path.expandvars(t)) == w for t, w in zip(toks[i:i + n], want)) \
+                    and _ends(toks, i + n):
+                return True
+    return False
+
+
+_OPS = set("();<>|&")
+
+
+def _ends(toks, j):
+    """Does the command end at token j (end of text, a shell operator, or a redirection like `2>&1`)?"""
+    if j >= len(toks):
+        return True
+    t = toks[j]
+    return set(t) <= _OPS or (t.isdigit() and j + 1 < len(toks) and toks[j + 1][:1] in "<>")
+
+
+def auto_transcript(argv, cwd=None, tries=3):
+    """The transcript of the agent running this command, or (None, reason). Candidates are the session's own
+    transcript and its subagents' (by CLAUDE_CODE_SESSION_ID, which a subagent inherits from its parent), else
+    every transcript for this working folder touched in the last day. The one chosen must record this very
+    `sieve gaps` call (same arguments) as running; with none, or more than one, nothing is confirmed."""
+    if "gaps" not in argv:
+        return None, "no `gaps` command in the arguments"
+    argv = argv[argv.index("gaps"):]
+    projects = _projects_dir()
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if sid and re.fullmatch(r"[\w-]{8,80}", sid):
-        hits = glob.glob(str(Path.home() / ".claude" / "projects" / "*" / f"{sid}.jsonl"))
-        if hits:
-            return hits[0]
-    cwd = os.path.realpath(cwd or os.getcwd())
-    folder = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-    files = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []
-    return str(files[0]) if files else None
+    mains = glob.glob(str(projects / "*" / f"{sid}.jsonl")) if sid and re.fullmatch(r"[\w-]{8,80}", sid) else []
+    if mains:
+        cands = [p for m in mains for p in _session_files(m)]
+        where = f"session {sid} and its {len(cands) - len(mains)} subagent transcripts"
+    else:
+        cwd = os.path.realpath(cwd or os.getcwd())
+        folder = projects / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        if not folder.is_dir():
+            return None, f"no Claude Code transcripts for {cwd}"
+        cutoff = time.time() - FOLDER_HOURS * 3600
+        cands = []
+        for m in folder.glob("*.jsonl"):
+            cands += [p for p in _session_files(m) if p.exists() and p.stat().st_mtime >= cutoff]
+        where = f"{len(cands)} transcripts for {cwd} touched in the last {FOLDER_HOURS} h"
+    for k in range(tries):
+        hits = [str(p) for p in cands if any(runs_this(cmd, argv) for cmd in _running_commands(p))]
+        if len(hits) == 1:
+            return hits[0], ""
+        if len(hits) > 1:
+            return None, f"{len(hits)} transcripts are running this same call ({', '.join(map(os.path.basename, hits))})"
+        if k + 1 < tries:
+            time.sleep(0.3)                                # in case the call's record is still being written
+    return None, f"none of {where} records this `sieve gaps` call as running"
 
 
 def parse_seen_args(items):
@@ -103,7 +209,8 @@ def rank_sections(c, queries, within="", since=None):
         fq = " OR ".join('"%s"' % w.replace('"', "") for w in words)
         rows = c.execute("select s.id from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
                          "where fts match ? and d.path like ? and d.mtime>=? "
-                         f"order by bm25(fts,{','.join(map(str, core.BM25_W))}) limit {core.SECTION_CAP}",
+                         f"order by bm25(fts,{','.join(map(str, core.BM25_W))}), d.path, s.line "
+                         f"limit {core.SECTION_CAP}",
                          (fq, f"%{within}%", float(since_ts))).fetchall()
         for r, (sid,) in enumerate(rows, 1):
             score[sid] += 1 / (core.RRF_K + r)
