@@ -85,6 +85,7 @@ def freshness_line(g, conn=None):
     if not f["built"]:
         return "graph: no build date recorded · rebuild: sieve cartographer build"
     age = f["age_days"]
+    age = max(0.0, age)
     ago = f"{age * 24:.0f} h ago" if age < 1 else f"{age:.0f} d ago"
     bits = [f"graph built {f['built'][:16].replace('T', ' ')} ({ago})"]
     if conn is not None:

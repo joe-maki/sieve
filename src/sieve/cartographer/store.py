@@ -24,6 +24,7 @@ from . import units as U
 
 FORMAT = "JSON Graph Format v2"
 VOCABULARY = {"isPartOf": "dcterms:isPartOf", "references": "dcterms:references", "related": "skos:related",
+              "variantOf": "prov:alternateOf",
               "imports": "dcterms:requires", "wraps": "dcterms:requires", "wasDerivedFrom": "prov:wasDerivedFrom"}
 SKIP_TOP = ("container", "log", "notes", "tooldir")
 
@@ -71,6 +72,7 @@ def build(conn, out=None, quiet=False):
         ev = J.Evidence(Graph(doc), conn)
         roles = {p: J.role(ev, p) for p, u in units.items() if u.kind not in ("note", "tool")}
         doc = _assemble(units, edges, stats, st, tmeta, runs_by, cfg, roles)
+    _add_worktrees(doc, conn)
     meta = doc["graph"]["metadata"]
     meta["seconds"] = round(time.time() - t0, 1)
     out = out or store_path()
@@ -163,6 +165,36 @@ def _assemble(units, edges, stats, st, tmeta, runs_by, cfg, roles=None):
             "roles": dict(roles_n), "vocabulary": VOCABULARY, "seconds": None}
     return {"graph": {"id": "cartographer", "type": "sieve cartographer", "directed": True, "metadata": meta,
                       "nodes": nodes, "edges": elist}}
+
+
+def _add_worktrees(doc, conn):
+    """Indexed git worktrees (config "worktrees": true) as `worktree` nodes, each a variantOf (prov:alternateOf) the
+    unit its trunk is; the worktree's documents (only those that differ from the trunk, or are new) fold into it.
+    Its top is the trunk's top, so related treats a worktree's documents as the trunk's."""
+    g = doc["graph"]
+    try:
+        rows = conn.execute("select path, trunk, name, branch, last_commit from worktrees").fetchall()
+    except Exception:                                         # an index from before worktrees were kept
+        return
+    for wt, trunk, name, branch, last in rows:
+        t = g["nodes"].get(trunk)
+        if not t:
+            continue
+        docs = conn.execute("select count(*), min(mtime), max(mtime) from docs where path >= ? and path < ?",
+                            (wt + "/", wt + "0")).fetchone()
+        top = t["metadata"]["top"]
+        g["nodes"][wt] = {"label": os.path.basename(wt), "metadata": {
+            "id": f"worktree:{short(wt)}", "kind": "worktree", "parent": None, "top": top,
+            "why": f"git worktree of {short(trunk)} (branch {branch})", "docs": docs[0], "first": iso(docs[1]),
+            "last": iso(docs[2]), "community": t["metadata"].get("community"), "z": None, "p": None, "hub_role": None,
+            "betweenness": None, "degree": None, "strength": None, "flag": None, "flag_why": None, "ext_in": 0,
+            "role": "part", "role_margin": None, "role_why": ["git worktree"], "branch": branch,
+            "last_commit": iso(last)}}
+        g["edges"].append({"source": wt, "target": trunk, "relation": "variantOf", "directed": True, "metadata": {
+            "level": "unit", "weight": 1.0, "docs": docs[0], "links": 0, "first": iso(docs[1]), "last": iso(docs[2]),
+            "provenance": "EXTRACTED", "evidence": [[os.path.join(wt, ".git"), 1]], "branch": branch,
+            "last_commit": iso(last)}})
+    g["metadata"]["worktrees"] = len(rows)
 
 
 def _runs_by_unit(st, resolve):

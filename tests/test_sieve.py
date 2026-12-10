@@ -255,6 +255,94 @@ class Unresolved(unittest.TestCase):
         self.assertIn("2 relative paths sieve couldn't place", o)
 
 
+class Worktrees(unittest.TestCase):
+    """A git worktree beside a trunk under the roots: only documents that differ from the trunk are indexed, and
+    the trunk's documents say when a worktree holds a newer copy. Git's files are made by hand (no git needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = os.path.realpath(cls.tmp.name)
+        tr, wt = cls.trunk, cls.wt = os.path.join(t, "repo"), os.path.join(t, "repo-feature")
+        meta = os.path.join(tr, ".git", "worktrees", "repo-feature")
+        write(meta, "gitdir", os.path.join(wt, ".git") + "\n")
+        write(meta, "HEAD", "ref: refs/heads/feature\n")
+        write(meta, "logs/HEAD", "0 1 A <a@b> 1700000000 +0000\tcommit: first\n"
+                                 "1 2 A <a@b> 1700000500 +0000\tcheckout: moving\n")
+        write(wt, ".git", f"gitdir: {meta}\n")
+        write(os.path.join(t, "sub"), ".git", "gitdir: ../.git/modules/sub\n")     # a submodule: not a worktree
+        cls.same = write(tr, "specs/a/PLAN.md", "# Plan\nthe phase plan\n")
+        write(wt, "specs/a/PLAN.md", "# Plan\nthe phase plan\n")                   # identical: not indexed
+        cls.changed = write(tr, "specs/a/HANDOFF.md", "# Handoff\nNot yet executed.\n")
+        cls.wt_changed = write(wt, "specs/a/HANDOFF.md", "# Handoff\nPhase 1 done.\n")
+        cls.wt_new = write(wt, "specs/a/runs/P1.md", "# P1 record\nphase one executed\n")
+        old = 1600000000
+        for p in (cls.same, cls.changed):
+            os.utime(p, (old, old))
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [tr], "index": os.path.join(t, "i.sqlite"), "worktrees": True}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        core.reload()
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def test_detect(self):
+        w = core.worktree_of(self.wt)
+        self.assertEqual((w["trunk"], w["name"], w["branch"], w["last_commit"]),
+                         (self.trunk, "repo-feature", "feature", 1700000000.0))        # the last commit, not checkout
+        self.assertIsNone(core.worktree_of(os.path.join(self.t, "sub")))
+        self.assertIsNone(core.worktree_of(self.trunk))
+        self.assertEqual([x["path"] for x in core.worktrees_of_trunk(self.trunk)], [self.wt])
+
+    def test_only_differences_indexed(self):
+        docs = {p for (p,) in self.c.execute("select path from docs")}
+        self.assertIn(self.wt_changed, docs)
+        self.assertIn(self.wt_new, docs)
+        self.assertNotIn(os.path.join(self.wt, "specs/a/PLAN.md"), docs)
+        self.assertEqual(self.c.execute("select branch from worktrees").fetchall(), [("feature",)])
+
+    def test_flags(self):
+        from sieve import cli
+        newer, copy_of = core.worktree_copies(self.c)
+        notes = cli.worktree_notes(self.changed, 1600000000, newer, copy_of)
+        self.assertTrue(any("a worktree (feature) has a newer copy" in n for n in notes))
+        plan = cli.worktree_notes(self.same, 1600000000, newer, copy_of)
+        self.assertEqual(plan, ["⚑ a worktree (feature) has 1 newer document under this folder, not on the trunk"])
+        self.assertIn("worktree copy (feature)", cli.worktree_notes(self.wt_changed, 0, newer, copy_of)[0])
+
+    def test_off_by_default(self):
+        self.assertFalse(core.DEFAULTS["worktrees"])
+        cfgp = os.path.join(self.t, "config-off.json")
+        Path(cfgp).write_text(json.dumps({"roots": [self.trunk], "index": os.path.join(self.t, "off.sqlite")}))
+        core.reload(cfgp)
+        try:
+            c, _ = core.connect()
+            core.build(c, verbose=False)
+            self.assertFalse(any(p.startswith(self.wt) for (p,) in c.execute("select path from docs")))
+            self.assertEqual(c.execute("select count(*) from worktrees").fetchone()[0], 0)
+            c.close()
+        finally:
+            core.reload(os.path.join(self.t, "config.json"))
+
+    def test_graph_node(self):
+        from sieve.cartographer import store as TS
+        out = os.path.join(self.t, "g.json")
+        TS.build(self.c, out=out, quiet=True)
+        g = TS.load(out)
+        n = g.nodes[self.wt]
+        self.assertEqual((n["kind"], n["branch"], n["top"]), ("worktree", "feature", g.nodes[self.trunk]["top"]))
+        self.assertEqual([(e["target"], e["relation"]) for e in g.out[("unit", self.wt)]], [(self.trunk, "variantOf")])
+
+
 if __name__ == "__main__":
     unittest.main()
 

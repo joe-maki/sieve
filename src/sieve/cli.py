@@ -76,6 +76,24 @@ def _quote(q):
     return '"' + q.replace('"', '\\"') + '"'
 
 
+def worktree_notes(path, mt, wt_newer, wt_copy):
+    """A worktree's copy of this document, newer than it; or this document is itself a worktree's copy."""
+    out = []
+    if path in wt_copy:
+        t, br = wt_copy[path]
+        out.append(f"worktree copy ({br}) of {core.short(t)}")
+    for p, br, m in wt_newer.get(path, []):
+        if m > mt:
+            out.append(f"⚑ a worktree ({br}) has a newer copy ({core.day(m)}): {core.short(p)}")
+    if path not in wt_copy:        # documents a worktree added beside this one (new run records, say)
+        d = os.path.dirname(path) + os.sep
+        new = collections.Counter(br for t, xs in wt_newer.items() if t.startswith(d) and not os.path.exists(t)
+                                  for _, br, m in xs if m > mt)
+        for br, k in new.items():
+            out.append(f"⚑ a worktree ({br}) has {k} newer document{'s' if k > 1 else ''} under this folder, not on the trunk")
+    return out
+
+
 def cmd_find(c, a):
     ranked, capped = core.rank_many(c, a.queries, a.within, a.since, a.all_terms)
     multi = len(a.queries) > 1
@@ -96,6 +114,7 @@ def cmd_find(c, a):
               + f"\n{week} of the top 30 changed in the last 7 days"
               + (" · newest first (--recent)" if a.recent else ""))
     hubs, stale, returned = [], [], []
+    wt_newer, wt_copy = core.worktree_copies(c)
     for path, mt, hits, ss, sc, by in pool[:a.n]:
         returned.append([path.replace(core.HOME, "~"), [line for _, _, line, _, _ in ss[:2]]])
         which = f", wordings {','.join(str(q + 1) for q, _ in by)}" if multi else ""
@@ -120,6 +139,7 @@ def cmd_find(c, a):
                     stale.append((path, gap))
             else:
                 extra.append(f"folder last active {core.day(ta[1])}")
+        extra += worktree_notes(path, mt, wt_newer, wt_copy)
         print(f"   [{core.tag(lin)}{' · ' + ' · '.join(extra) if extra else ''}]")
         for crumb, title, line, snip, num in ss[:2]:
             print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
@@ -211,6 +231,8 @@ def cmd_stale(c, path):
     mt = st.st_mtime
     lin = core.lineage(c, path)
     print(f"{core.short(path)}  (modified {core.day(mt)})\n  [{core.tag(lin)}]")
+    for note in worktree_notes(path, mt, *core.worktree_copies(c)):
+        print(f"  {note}")
     ta = core.thread_activity(path)
     unit = ta[0] if ta else os.path.dirname(path)
     if ta:

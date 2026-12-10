@@ -31,6 +31,9 @@ DEFAULTS = {
     "max_bytes": 2_000_000,
     "container_subdirs": 15,
     "index": str(DEFAULT_INDEX),
+    # git worktrees of repos under the roots (`.git` file → gitdir …/.git/worktrees/NAME): index only the documents
+    # that differ from the trunk's copy at the same path, plus new ones, and flag trunk documents with a newer copy
+    "worktrees": False,
     # routes: what each find led to, learned from Claude Code transcripts by `sieve routes learn` (capture only)
     "routes": True,                 # also needs usage_log_queries: routes store wordings
     "routes_store": None,           # None → routes.jsonl beside the default index, never beside a test index
@@ -112,7 +115,8 @@ SCHEMA = """
   create table if not exists linkdone(doc integer primary key);
   create table if not exists unresolved(doc int, line int, raw text, ctx text, how text);
   create index if not exists unresolved_doc on unresolved(doc);
-  create table if not exists unresdone(doc integer primary key);"""
+  create table if not exists unresdone(doc integer primary key);
+  create table if not exists worktrees(path text primary key, trunk text, name text, branch text, last_commit real);"""
 
 
 def connect():
@@ -141,42 +145,136 @@ def _wide_dataset_exts(dp, dn):
     return {x for x, k in has.items() if x and x not in MARKDOWN and k >= 0.8 * len(dn)}
 
 
-def candidates(skipped):
+def worktree_of(path):
+    """If `path` is a git worktree (its `.git` is a file reading 'gitdir: <trunk>/.git/worktrees/<name>'), return
+    {path, trunk, name, branch, last_commit}; else None. Standard library only: reads the files git keeps."""
+    try:
+        with open(os.path.join(path, ".git"), errors="replace") as fh:
+            head = fh.read(4096)
+    except OSError:                 # no .git, or a .git folder (a trunk)
+        return None
+    m = re.match(r"gitdir:\s*(.+)", head.strip())
+    if not m:
+        return None
+    gd = os.path.normpath(os.path.join(path, m.group(1).strip()))
+    parts = gd.split(os.sep)
+    if len(parts) < 3 or parts[-2] != "worktrees" or parts[-3] != ".git":     # a submodule, not a worktree
+        return None
+    trunk = os.sep.join(parts[:-3])
+    branch, last = None, None
+    try:
+        with open(os.path.join(gd, "HEAD"), errors="replace") as fh:
+            h = fh.read().strip()
+        branch = h[len("ref: refs/heads/"):] if h.startswith("ref: refs/heads/") else h[:12]
+    except OSError:
+        pass
+    try:            # the newest reflog entry that made a commit, else the newest entry: its unix time
+        with open(os.path.join(gd, "logs", "HEAD"), errors="replace") as fh:
+            ents = [ln.split("\t", 1) for ln in fh if "\t" in ln]
+        when = [(e[0].split()[-2], e[1]) for e in ents if len(e[0].split()) >= 2]
+        made = [t for t, msg in when if msg.startswith(("commit", "merge", "cherry-pick", "rebase"))]
+        last = float((made or [t for t, _ in when])[-1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return {"path": os.path.normpath(path), "trunk": trunk, "name": parts[-1], "branch": branch, "last_commit": last}
+
+
+def worktrees_of_trunk(trunk):
+    """The live worktrees git lists for a trunk (`<trunk>/.git/worktrees/*/gitdir`), each confirmed by its own
+    `.git` file pointing back."""
+    out = []
+    base = os.path.join(trunk, ".git", "worktrees")
+    for e in _scan(base):
+        try:
+            with open(os.path.join(e.path, "gitdir"), errors="replace") as fh:
+                wt = os.path.dirname(os.path.normpath(fh.read().strip()))
+        except OSError:
+            continue
+        info = worktree_of(wt)
+        if info and os.path.normpath(info["trunk"]) == os.path.normpath(trunk):
+            out.append(info)
+    return out
+
+
+def _same_file(a, b, sa):
+    """Same bytes? Size first, then content."""
+    try:
+        if os.stat(b).st_size != sa.st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def candidates(skipped, found=None):
+    """Documents to index under the roots: (path, stat). With `found` (a dict; the worktrees option on), worktrees
+    of repos under the roots are collected into it and their differing documents yielded too."""
     exts = tuple(CFG.data["doc_exts"])
+    own_dirs, own_files = own_outputs()
     for root in CFG.roots:
         if not os.path.isdir(root):
             print(f"warning: root missing: {root}", file=sys.stderr)
             continue
-        bulk = {}                                   # folder -> types treated as data in its subtree
-        own_dirs, own_files = own_outputs()
-        for dp, dn, fn in os.walk(root):
-            dn[:] = [d for d in dn if d not in CFG.data["skip_dir_names"] and os.path.join(dp, d) not in own_dirs]
-            bulk[dp] = bulk.get(os.path.dirname(dp), set()) | _wide_dataset_exts(dp, dn)
-            per_ext = collections.Counter(os.path.splitext(f)[1].lower() for f in fn)
-            for f in fn:
-                if not f.endswith(exts):
-                    continue
-                ext = os.path.splitext(f)[1].lower()
-                if ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
-                    skipped[f"dataset ({ext})"] += 1
-                    continue
-                p = os.path.join(dp, f)
-                if p in own_files:
-                    skipped["sieve's own output"] += 1
-                    continue
-                rule = next((s for s in CFG.skip if any(fnmatch.fnmatch(p, g) for g in s["globs"])), None)
-                if rule and not (rule["keep"] and rule["keep"].match(f)):
-                    skipped[rule["why"]] += 1
-                    continue
-                try:
-                    st = os.stat(p)
-                except OSError:
-                    skipped["unreadable"] += 1
-                    continue
-                if st.st_size > CFG.data["max_bytes"]:
-                    skipped["over max_bytes"] += 1
-                    continue
-                yield p, st
+        yield from _walk(root, skipped, exts, own_dirs, own_files, found)
+    if found is not None:          # worktrees outside every root: only what differs from the trunk
+        outside = [w for w in found.values() if not any(w["path"].startswith(r.rstrip("/") + "/") for r in CFG.roots)]
+        _WT_ROOTS[:] = [w["path"] for w in outside]           # their links resolve as inside a root
+        for w in outside:
+            if os.path.isdir(w["path"]):
+                yield from _walk(w["path"], skipped, exts, own_dirs, own_files, found, wt=w)
+
+
+def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None):
+    """Documents under one folder. With `found` (worktrees on), a trunk's worktrees are collected into it, and
+    files inside a worktree (`wt`, or one met on the way) are yielded only if they differ from the trunk's copy."""
+    bulk = {}                                   # folder -> types treated as data in its subtree
+    inside = {}                                 # folder -> the worktree it sits in
+    if wt:
+        inside[root] = wt
+    for dp, dn, fn in os.walk(root):
+        if found is not None:
+            if ".git" in dn:
+                for w in worktrees_of_trunk(dp):
+                    found.setdefault(w["path"], w)
+            w = inside.get(dp) or inside.get(os.path.dirname(dp))
+            if w is None and ".git" in fn:
+                w = worktree_of(dp)
+                if w:
+                    found.setdefault(w["path"], w)
+            if w:
+                inside[dp] = w
+        dn[:] = [d for d in dn if d not in CFG.data["skip_dir_names"] and os.path.join(dp, d) not in own_dirs]
+        bulk[dp] = bulk.get(os.path.dirname(dp), set()) | _wide_dataset_exts(dp, dn)
+        per_ext = collections.Counter(os.path.splitext(f)[1].lower() for f in fn)
+        for f in fn:
+            if not f.endswith(exts):
+                continue
+            ext = os.path.splitext(f)[1].lower()
+            if ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
+                skipped[f"dataset ({ext})"] += 1
+                continue
+            p = os.path.join(dp, f)
+            if p in own_files:
+                skipped["sieve's own output"] += 1
+                continue
+            rule = next((s for s in CFG.skip if any(fnmatch.fnmatch(p, g) for g in s["globs"])), None)
+            if rule and not (rule["keep"] and rule["keep"].match(f)):
+                skipped[rule["why"]] += 1
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                skipped["unreadable"] += 1
+                continue
+            if st.st_size > CFG.data["max_bytes"]:
+                skipped["over max_bytes"] += 1
+                continue
+            w = inside.get(dp) if found is not None else None
+            if w and _same_file(p, os.path.join(w["trunk"], os.path.relpath(p, w["path"])), st):
+                skipped["same as the trunk (worktree)"] += 1
+                continue
+            yield p, st
 
 
 REFRESH_WAIT = 10.0        # seconds a query waits for another process's refresh before using the index as it is
@@ -230,7 +328,8 @@ def build(c, full=False, verbose=True, wait=None):
 def _build(c, full, verbose):
     t, skipped, seen, changed = time.time(), collections.Counter(), set(), 0
     have = {p: (i, m, s) for i, p, m, s in c.execute("select id,path,mtime,size from docs")}
-    for p, st in candidates(skipped):
+    found = {} if CFG.data.get("worktrees") else None
+    for p, st in candidates(skipped, found):
         seen.add(p)
         old = have.get(p)
         if old and not full and (old[1], old[2]) == (st.st_mtime, st.st_size):
@@ -257,6 +356,9 @@ def _build(c, full, verbose):
     gone = [v[0] for p, v in have.items() if p not in seen]
     for d in gone:
         drop(c, d)
+    c.execute("delete from worktrees")
+    c.executemany("insert into worktrees(path,trunk,name,branch,last_commit) values(?,?,?,?,?)",
+                  [(w["path"], w["trunk"], w["name"], w["branch"], w["last_commit"]) for w in (found or {}).values()])
     backfill = sync_links(c)
     c.commit()
     if verbose or changed or gone or backfill:
@@ -333,6 +435,19 @@ def load_docs(c):
     HTML report counts as a document while an HTML page in a bulk folder counts as data."""
     _DOCS.clear()
     _DOCS.update(p for (p,) in c.execute("select path from docs"))
+    _WT_ROOTS[:] = [p for (p,) in c.execute("select path from worktrees")]
+
+
+def worktree_copies(c):
+    """{trunk document: [(worktree copy, branch, its mtime)]} and {worktree copy: (trunk document, branch)} for the
+    indexed worktree documents (those that differ from the trunk, or are new there)."""
+    newer, copy_of = collections.defaultdict(list), {}
+    for wt, trunk, branch in c.execute("select path, trunk, branch from worktrees").fetchall():
+        for p, mt in c.execute("select path, mtime from docs where path >= ? and path < ?", (wt + "/", wt + "0")):
+            t = os.path.join(trunk, os.path.relpath(p, wt))
+            copy_of[p] = (t, branch)
+            newer[t].append((p, branch, mt))
+    return newer, copy_of
 
 
 PROSE = {".md", ".markdown", ".html", ".htm", ".rst", ".org"}
@@ -349,7 +464,10 @@ def kind_of(path):
 
 
 def root_of(path):
-    return next((r for r in CFG.roots if path.startswith(r.rstrip("/") + "/")), None)
+    return next((r for r in CFG.roots + _WT_ROOTS if path.startswith(r.rstrip("/") + "/")), None)
+
+
+_WT_ROOTS = []          # indexed worktrees outside the roots resolve their links like a root (load_docs fills it)
 
 
 def resolve(raw, doc_path):
