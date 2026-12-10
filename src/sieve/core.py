@@ -34,6 +34,10 @@ DEFAULTS = {
     # git worktrees of repos under the roots (`.git` file → gitdir …/.git/worktrees/NAME): index only the documents
     # that differ from the trunk's copy at the same path, plus new ones, and flag trunk documents with a newer copy
     "worktrees": False,
+    # documents whose missing references lineage and stale don't report: folders that quote other documents
+    # (judge packets, say). fnmatch globs on the full path ("~/x/packets/*"), or plain path parts ("packets",
+    # "w2/packets") matched as whole folder names anywhere in the path
+    "missing_refs_skip": [],
     # routes: what each find led to, learned from Claude Code transcripts by `sieve routes learn` (capture only)
     "routes": True,                 # also needs usage_log_queries: routes store wordings
     "routes_store": None,           # None → routes.jsonl beside the default index, never beside a test index
@@ -84,6 +88,20 @@ class Config:
         self.skip = [{"why": s.get("why", "skipped"), "globs": [os.path.expanduser(g) for g in s["globs"]],
                       "keep": re.compile(s["keep_names_re"]) if s.get("keep_names_re") else None}
                      for s in d["skip"]]
+        self.missing_skip = [os.path.expanduser(g) for g in d.get("missing_refs_skip") or []]
+
+    def skips_missing(self, path):
+        """Is `path` one whose missing references are not reported (config missing_refs_skip)?"""
+        parts = path.split("/")
+        for g in self.missing_skip:
+            if any(ch in g for ch in "*?["):
+                if fnmatch.fnmatch(path, g):
+                    return True
+                continue
+            want = [x for x in g.strip("/").split("/") if x]
+            if want and any(parts[i:i + len(want)] == want for i in range(len(parts) - len(want) + 1)):
+                return True
+        return False
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -364,7 +382,7 @@ def _build(c, full, verbose):
     if verbose or changed or gone or backfill:
         n = c.execute("select count(*) from docs").fetchone()[0]
         print(f"[index] {n} docs · {changed} updated · {len(gone)} removed"
-              f"{f' · links read for {backfill} older docs' if backfill else ''} · {time.time() - t:.1f}s",
+              f"{f' · references read for {backfill} older docs' if backfill else ''} · {time.time() - t:.1f}s",
               file=sys.stderr)
     if verbose and skipped:
         print("[index] skipped:", dict(skipped), file=sys.stderr)
@@ -470,11 +488,12 @@ def root_of(path):
 _WT_ROOTS = []          # indexed worktrees outside the roots resolve their links like a root (load_docs fills it)
 
 
-def resolve(raw, doc_path):
+def resolve(raw, doc_path, self_ok=False):
     """The existing file or folder a reference in `doc_path` points at, or None. Tries the path as
     written, then relative to the document's folder and each folder above it up to its own root; a path
     with a slash may also sit one level above that root (a sibling project). Never jumps into another
-    root by name alone, and never leaves the home folder (/dev/null, /usr/bin are shell talk)."""
+    root by name alone, and never leaves the home folder (/dev/null, /usr/bin are shell talk). The document itself
+    counts only with self_ok."""
     # quotes off both ends, trailing punctuation off the end only: a leading "." belongs to ./ and ../
     r = raw.strip().strip("'\"").rstrip(".,;:)").split("#")[0]
     r = re.sub(r":\d+(?:[-:]\d+)*$", "", r)          # file.py:42 / file.md:10-20
@@ -495,7 +514,7 @@ def resolve(raw, doc_path):
             tries.append(os.path.join(os.path.dirname(root), r))
     for t in tries:
         t = os.path.normpath(t)
-        if t != doc_path and t.startswith(HOME + "/") and os.path.exists(t):
+        if (self_ok or t != doc_path) and t.startswith(HOME + "/") and os.path.exists(t):
             return t
     return None
 
@@ -552,7 +571,7 @@ def add_links(c, doc, path, text, links=True):
                     seen[raw] = resolve(raw, path)
                 if seen[raw]:
                     rows[(n, seen[raw])] = (doc, n, raw, seen[raw], line.strip()[:300])
-                elif prose and path_like(raw, markdown=i == 0):
+                elif prose and path_like(raw, markdown=i == 0) and resolve(raw, path, self_ok=True) != path:
                     unres[(n, raw.strip().rstrip(".,;:)"))] = (doc, n, raw, line.strip()[:300], ref_how(raw, i == 0))
     # a token the markdown or backtick pattern resolved on this line is not also missing as a bare-path fragment
     unres = {k: v for k, v in unres.items() if not any(k[1] in r[2] and k[0] == r[1] for r in rows.values())}
@@ -566,10 +585,13 @@ def add_links(c, doc, path, text, links=True):
 def missing_refs(c, path):
     """References in the document to paths that aren't there now: the unresolved ones kept at index time, plus
     resolved links whose target has since gone. Each: (line, raw, context, how, guess, n_same_name); how is
-    'anchored' (names one place, so it is missing there) or 'loose' (a bare relative path sieve couldn't place:
-    possibly written from elsewhere, not proof of a missing file); guess is an indexed file with the same name
-    elsewhere (unconfirmed: 'moved to?'), chosen only when its name is unique in the index or it shares the
-    reference's last two path parts."""
+    'anchored' (names one place: a markdown link, an absolute or ~ path, ./ or ../ to a file; so it is missing
+    there) or 'loose' (a bare relative path: possibly written from a repo root or another project, so neither
+    proof of a missing file nor checked clean); guess is an indexed file with the same name elsewhere (unconfirmed:
+    'moved to?'), chosen only when its name is unique in the index or it shares the reference's last two path
+    parts. Nothing for a document under config missing_refs_skip."""
+    if CFG.skips_missing(path):
+        return []
     doc = c.execute("select id from docs where path=?", (path,)).fetchone()
     if not doc:
         return []
@@ -581,7 +603,10 @@ def missing_refs(c, path):
     for line, raw, tgt, ctx in c.execute("select line, raw, target, ctx from links where doc=? order by line", doc):
         if raw not in seen and not os.path.exists(tgt):
             seen.add(raw)
-            out.append((line, raw, ctx, "anchored"))         # it resolved when indexed: it was there
+            # anchored by the same rule as at index time; a bare name that resolved then stays loose, as it would
+            # be had the document been read again since
+            md = f"]({raw}" in (ctx or "") or f"](<{raw}" in (ctx or "")
+            out.append((line, raw, ctx, ref_how(raw, md)))
     return [(line, raw, ctx, how) + moved_guess(c, raw, path) for line, raw, ctx, how in out]
 
 

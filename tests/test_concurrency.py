@@ -225,6 +225,31 @@ class ConcurrentRefresh(unittest.TestCase):
         c.close()
         self.check_whole()
 
+    def test_unresolved_backfill_runs_inside_the_serialized_refresh(self):
+        """An index from before missing references were kept is backfilled by a refresh, under its lock."""
+        import fcntl
+        doc = write(self.root, "cites.md", "# Cites\nSee [old](./gone/OLD.md).\n")
+        c, w = core.connect()
+        core.build(c, verbose=False)
+        q = "select count(*) from unresolved u join docs d on d.id=u.doc where d.path=?"
+        self.assertEqual(c.execute(q, (doc,)).fetchone()[0], 1)
+        c.execute("delete from unresolved")
+        c.execute("delete from unresdone")                       # as an index from before the table existed
+        c.commit()
+        with open(str(core.CFG.index) + ".lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(core, "REFRESH_WAIT", 0.2), contextlib.redirect_stderr(io.StringIO()):
+                core.refresh(c, w)
+            self.assertEqual(c.execute("select count(*) from unresdone").fetchone()[0], 0)   # waited, did nothing
+            fcntl.flock(held, fcntl.LOCK_UN)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            core.refresh(c, w)
+        self.assertIn("references read for", err.getvalue())
+        self.assertEqual(c.execute(q, (doc,)).fetchone()[0], 1)
+        self.assertEqual(c.execute("select count(*) from unresdone").fetchone()[0], len(self.files) + 1)
+        c.close()
+
 
 class StableOrder(unittest.TestCase):
     """Equal BM25 scores rank by path, then line, whatever order the sections were indexed in."""

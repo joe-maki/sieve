@@ -170,6 +170,7 @@ class Unresolved(unittest.TestCase):
         t = cls.t = os.path.realpath(cls.tmp.name)
         r = cls.root = os.path.join(t, "work")
         cls.keep = write(r, "exp/keep.md", "# Keep\n")
+        cls.loose_kept = write(r, "exp/loose-kept.md", "# Loose\n")
         write(r, "elsewhere/moved/PLAN-unique-2026.md", "# Moved plan\n")
         for d in ("a", "b"):
             write(r, f"{d}/README.md", "# readme\n")
@@ -179,7 +180,10 @@ class Unresolved(unittest.TestCase):
             f"Worktree at {t}/work-removed-branch and kept at `../exp/keep.md`.",
             "Code in `src/app/main.ts` and `../ipc/guard`; and/or TP/FP 3/5; https://x.org/a/b.md; `runs/*/x.md`",
             "Shell talk: /usr/bin/env.",
+            "Bare from the root: exp/loose-kept.md here.",
+            f"This file: {r}/notes/SUMMARY.md and [me](./SUMMARY.md).",
         ]) + "\n")
+        cls.packet = write(r, "w2/packets/case-01.md", "# Packet\nQuoted: [old](../../gone/OLD-quoted.md)\n")
         write(r, "data/list.json", json.dumps({"files": ["../nope/a.md", "missing/b.md"]}))
         cfgp = os.path.join(t, "config.json")
         Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
@@ -208,8 +212,8 @@ class Unresolved(unittest.TestCase):
         self.assertEqual(got.get("src/app/main.ts"), "loose")                       # written from a repo root?
         self.assertEqual(got.get("../ipc/guard"), "loose")                          # an import specifier
         for noise in ("and/or", "TP/FP", "3/5", "https://x.org/a/b.md", "runs/*/x.md", "/usr/bin/env",
-                      "../exp/keep.md"):
-            self.assertNotIn(noise, got)          # not paths, outside home (the test's home), globs, or resolved
+                      "../exp/keep.md", f"{self.root}/notes/SUMMARY.md", "./SUMMARY.md"):
+            self.assertNotIn(noise, got)   # a document citing itself is not missing          # not paths, outside home (the test's home), globs, or resolved
         n = self.c.execute("select count(*) from unresolved u join docs d on d.id=u.doc where d.path like ?",
                            ("%.json",)).fetchone()[0]
         self.assertEqual(n, 0)                                                      # data lists paths, doesn't cite
@@ -249,10 +253,51 @@ class Unresolved(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             cli.cmd_lineage(self.c, self.doc)
         o = out.getvalue()
-        self.assertIn("cites 3 paths missing now", o)
+        self.assertIn("cites 3 paths missing now", o)                  # anchored only
         self.assertIn("moved to? ", o)
-        self.assertIn("(unconfirmed)", o)
-        self.assertIn("2 relative paths sieve couldn't place", o)
+        self.assertIn("(unconfirmed guess)", o)
+        for loose in ("src/app/main.ts", "../ipc/guard", "couldn't place"):
+            self.assertNotIn(loose, o)                  # loose refs: never reported missing, no count either
+
+    def test_loose_link_gone_stays_silent(self):
+        """A bare relative path that resolved when indexed and is gone now stays loose: not reported."""
+        import io, contextlib
+        from sieve import cli
+        os.remove(self.loose_kept)
+        try:
+            miss = {m[1]: m for m in core.missing_refs(self.c, self.doc)}
+            self.assertEqual(miss["exp/loose-kept.md"][3], "loose")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.print_missing(self.c, self.doc)
+            self.assertNotIn("loose-kept", out.getvalue())
+            self.assertIn("cites 3 paths missing now", out.getvalue())
+        finally:
+            write(self.root, "exp/loose-kept.md", "# Loose\n")
+
+    def test_missing_refs_skip(self):
+        import io, contextlib
+        from sieve import cli
+
+        def printed(path):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.print_missing(self.c, path)
+            return out.getvalue()
+        self.assertEqual(core.DEFAULTS["missing_refs_skip"], [])
+        self.assertIn("cites 1 path missing now", printed(self.packet))                 # fires by default
+        saved = core.CFG.missing_skip
+        try:
+            for rule in (["w2/packets"], ["packets"], [os.path.join(self.root, "w2", "packets", "*")]):
+                core.CFG.missing_skip = rule
+                self.assertEqual(core.missing_refs(self.c, self.packet), [], rule)
+                self.assertEqual(printed(self.packet), "", rule)                         # silent when skipped
+                self.assertIn("cites 3 paths missing now", printed(self.doc))            # others still report
+            for rule in (["packet"], ["kets"], ["*/other/*"]):                           # whole folder names only
+                core.CFG.missing_skip = rule
+                self.assertIn("cites 1 path missing now", printed(self.packet), rule)
+        finally:
+            core.CFG.missing_skip = saved
 
 
 class Worktrees(unittest.TestCase):

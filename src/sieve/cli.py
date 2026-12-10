@@ -164,26 +164,19 @@ def cmd_find(c, a):
 
 
 def print_missing(c, path, cap=8):
-    """'cites N paths missing now', with an unconfirmed 'moved to?' where a file of the same name is indexed
-    elsewhere. Bare relative paths sieve couldn't place are counted apart: unresolved, not proof of a missing file,
-    and never treated as clean."""
-    miss = core.missing_refs(c, path)
-    gone = [m for m in miss if m[3] == "anchored"]
-    loose = [m for m in miss if m[3] != "anchored"]
+    """'cites N paths missing now' for anchored references only (a markdown link, an absolute or ~ path, ./ or ../
+    to a file), with an unconfirmed 'moved to?' where a file of the same name is indexed elsewhere. Bare relative
+    paths sieve couldn't place print nothing: they are kept as unresolved, never reported missing and never counted
+    as checked (most are written from a repo root or another project, so a count would show on most documents and
+    say nothing). Silent for documents under config missing_refs_skip."""
+    gone = [m for m in core.missing_refs(c, path) if m[3] == "anchored"]
     if gone:
         print(f"\n  ⚑ cites {len(gone)} path{'s' if len(gone) > 1 else ''} missing now:")
         for line, raw, _, _, guess, _ in gone[:cap]:
-            print(f"     :{line}  {raw[:110]}" + (f"   → moved to? {core.short(guess)} (unconfirmed)" if guess else ""))
+            print(f"     :{line}  {raw[:110]}" + (f"   → moved to? {core.short(guess)} (unconfirmed guess)" if guess else ""))
         if len(gone) > cap:
             print(f"     … {len(gone) - cap} more")
-    if loose:
-        placed = [m for m in loose if m[4]]
-        print(f"\n  {len(loose)} relative path{'s' if len(loose) > 1 else ''} sieve couldn't place (maybe written from a"
-              f" repo root or another project; unresolved, not checked)" +
-              (f"; same name elsewhere for {len(placed)}:" if placed else ""))
-        for line, raw, _, _, guess, _ in placed[:min(cap, 5)]:
-            print(f"     :{line}  {raw[:80]}   → {core.short(guess)}?")
-    return miss
+    return gone
 
 
 def cmd_lineage(c, path):
