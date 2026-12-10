@@ -78,8 +78,30 @@ class View:
         return out, inn
 
 
-def cmd_units(g, path=None, depth=2):
+def freshness_line(g, conn=None):
+    """One line up front: when the graph was built and how far the disk has moved since. A stale graph is still
+    used, with this warning, never as a silent miss."""
+    f = S.freshness(g, conn)
+    if not f["built"]:
+        return "graph: no build date recorded · rebuild: sieve cartographer build"
+    age = f["age_days"]
+    ago = f"{age * 24:.0f} h ago" if age < 1 else f"{age:.0f} d ago"
+    bits = [f"graph built {f['built'][:16].replace('T', ' ')} ({ago})"]
+    if conn is not None:
+        bits.append(f"{f['changed']} of its {f['tops']} top-level units have documents changed since")
+        if f["new_dirs"]:
+            bits.append(f"{f['new_dirs']} new folder{'s' if f['new_dirs'] > 1 else ''} it doesn't know")
+    if f["gone"]:
+        bits.append(f"{f['gone']} gone from disk")
+    line = " · ".join(bits)
+    if f["stale"]:
+        line += f"\n  ⚑ stale: links made since are missing from it; using it anyway → refresh: {CMD} build (~10 s)"
+    return line
+
+
+def cmd_units(g, path=None, depth=2, conn=None):
     v = View(g)
+    print(freshness_line(g, conn))
     roots = [v.resolve(path)] if path else sorted(p for p, r in v.u.items() if r["parent"] is None)
     kids = {}
     for p, r in v.u.items():
@@ -185,6 +207,7 @@ def cmd_related(conn, g, wordings, n=15, start=None, direction=None):
     v = View(g)
     starts = [v.resolve(s) for s in start] if start else None
     seed_docs, seeds, rows = R.related(conn, g, wordings, n=n, start=starts, direction=direction)
+    print(freshness_line(g, conn))
     if not seeds:
         print("related: find returned nothing for these wordings")
         return

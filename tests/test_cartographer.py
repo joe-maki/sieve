@@ -1,6 +1,6 @@
 """cartographer: unit detection, edges, graph measures and the commands, on a small made-up workspace.
 Run: python3 -m unittest discover tests"""
-import contextlib, io, json, os, sqlite3, sys, tempfile, unittest
+import contextlib, io, json, os, sqlite3, sys, tempfile, time, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -328,6 +328,35 @@ class Workspace(unittest.TestCase):
         src = RL.related(self.c, self.db, [], start=[one], direction="sources")[2]          # what alpha-one cites
         self.assertEqual([(r["unit"], r["dirs"]) for r in src], [(os.path.join(self.ws, "app"), {"→"})])
         self.assertIn("run", src[0]["links"][0][2])
+
+    def test_freshness_line(self):
+        f = TS.freshness(self.db, self.c)
+        self.assertEqual((f["changed"], f["new_dirs"], f["gone"], f["stale"]), (0, 0, 0, False))
+        self.assertNotIn("stale", TC.freshness_line(self.db, self.c))
+        new = write(self.ws, "lab/2026-01-09-new/REPORT.md", "# New study\n")       # a folder the graph lacks
+        old = os.path.join(self.ws, "lab/2026-01-03-beta/REPORT.md")
+        st = os.stat(old)
+        os.utime(old, (st.st_atime, st.st_mtime + 86400 * 400))                       # an edit after the build
+        os.utime(new, (st.st_atime, st.st_mtime + 86400 * 400))
+        try:
+            core.build(self.c, verbose=False)
+            f = TS.freshness(self.db, self.c)
+            self.assertEqual((f["new_dirs"], f["changed"], f["stale"]), (1, 1, True))
+            line = TC.freshness_line(self.db, self.c)
+            self.assertIn("1 new folder it doesn't know", line)
+            self.assertIn("⚑ stale", line)
+            self.assertIn("cartographer build", line)
+            self.assertTrue(TS.freshness(self.db, self.c, now=time.time() + 8 * 86400)["stale"])   # old enough
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                TC.cmd_related(self.c, self.db, ["Builds"])
+                TC.cmd_units(self.db, None, 1, self.c)
+            self.assertEqual(out.getvalue().count("graph built "), 2)        # both say it up front
+        finally:
+            os.remove(new)
+            os.rmdir(os.path.dirname(new))
+            os.utime(old, (st.st_atime, st.st_mtime))
+            core.build(self.c, verbose=False)
 
     def test_resolve_prefers_exact_tail(self):
         v = TC.View(self.db)

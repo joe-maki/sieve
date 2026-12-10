@@ -222,6 +222,44 @@ class Graph:
                 self.inn[(e["metadata"]["level"], e["target"])].append(e)
 
 
+STALE_DAYS, STALE_SHARE = 7, 0.10      # graph older than this, or this share of its projects changed: say rebuild
+
+
+def freshness(g, conn=None, now=None):
+    """How far the disk has moved since the graph was built, from the index (no file walk): {built, age_days,
+    tops, changed (top units with documents changed since), new_dirs (folders with new documents that the graph
+    has no unit for), gone (units whose folder or file is gone), stale (worth a rebuild)}."""
+    built = g.meta.get("built")
+    out = {"built": built, "age_days": None, "tops": sum(1 for p, n in g.nodes.items() if n["top"] == p),
+           "changed": 0, "new_dirs": 0, "gone": 0, "stale": True}
+    if not built:
+        return out
+    bt = datetime.datetime.fromisoformat(built).timestamp() + 1      # stored to the second
+    out["age_days"] = ((now or time.time()) - bt) / 86400
+    out["gone"] = sum(1 for p, n in g.nodes.items() if n["top"] == p and not os.path.exists(p))
+    changed, new_dirs = set(), set()
+    if conn is not None:
+        for (p,) in conn.execute("select path from docs where mtime > ?", (bt,)):
+            q = os.path.dirname(p)
+            u = p if p in g.nodes else None
+            while u is None and q and q != os.path.dirname(q):
+                if q in g.nodes:
+                    u = q
+                else:
+                    q = os.path.dirname(q)
+            if u is None:
+                continue
+            n = g.nodes[u]
+            if n["kind"] in SKIP_TOP and os.path.dirname(p) != u:      # a new folder under a container
+                new_dirs.add(os.path.join(u, os.path.relpath(p, u).split(os.sep)[0]))
+            else:
+                changed.add(n["top"])
+    out["changed"], out["new_dirs"] = len(changed), len(new_dirs)
+    out["stale"] = bool(out["gone"] or out["new_dirs"] or out["age_days"] >= STALE_DAYS or
+                        out["changed"] >= STALE_SHARE * max(1, out["tops"]))
+    return out
+
+
 def load(path=None):
     p = path or store_path()
     if not os.path.exists(p):

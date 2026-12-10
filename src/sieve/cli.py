@@ -517,7 +517,8 @@ def main(argv=None):
         if a.action == "tools":
             return TC.cmd_tools(g, a.target, a.n if a.n != 15 else 40, a.sort)
         if a.action == "units":
-            return TC.cmd_units(g, a.target, a.depth)
+            c, _ = core.connect()
+            return TC.cmd_units(g, a.target, a.depth, c)
         if a.action == "hop":
             if not a.target:
                 raise SystemExit("cartographer hop: name a unit (a path, an id, or a unique part of a path)")
