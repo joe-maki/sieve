@@ -109,7 +109,10 @@ SCHEMA = """
   create table if not exists links(doc int, line int, raw text, target text, ctx text);
   create index if not exists links_doc on links(doc);
   create index if not exists links_target on links(target);
-  create table if not exists linkdone(doc integer primary key);"""
+  create table if not exists linkdone(doc integer primary key);
+  create table if not exists unresolved(doc int, line int, raw text, ctx text, how text);
+  create index if not exists unresolved_doc on unresolved(doc);
+  create table if not exists unresdone(doc integer primary key);"""
 
 
 def connect():
@@ -281,16 +284,23 @@ def refresh(c, writable):
 
 
 def sync_links(c):
-    """Read links for documents indexed before link tracking existed; drop rows of removed documents."""
-    c.execute("delete from links where doc not in (select id from docs)")
-    c.execute("delete from linkdone where doc not in (select id from docs)")
+    """Read links for documents indexed before link tracking existed (and unresolved references for those indexed
+    before that was kept); drop rows of removed documents."""
+    for t in ("links", "linkdone", "unresolved", "unresdone"):
+        c.execute(f"delete from {t} where doc not in (select id from docs)")
     todo = c.execute("select id, path from docs where id not in (select doc from linkdone)").fetchall()
-    for doc, path in todo:
-        try:
-            add_links(c, doc, path, Path(path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            pass
-    return len(todo)
+    more = c.execute("select id, path from docs where id in (select doc from linkdone) "
+                     "and id not in (select doc from unresdone)").fetchall()
+    prose = lambda p: os.path.splitext(p)[1].lower() in UNRES_EXTS                   # noqa: E731
+    c.executemany("insert or ignore into unresdone(doc) values(?)", [(d,) for d, p in more if not prose(p)])
+    more = [(d, p) for d, p in more if prose(p)]                                       # the rest record none
+    for rows, links in ((todo, True), (more, False)):
+        for doc, path in rows:
+            try:
+                add_links(c, doc, path, Path(path).read_text(encoding="utf-8", errors="replace"), links=links)
+            except OSError:
+                pass
+    return len(todo) + len(more)
 
 
 def drop(c, doc):
@@ -298,6 +308,8 @@ def drop(c, doc):
         return
     c.execute("delete from links where doc=?", (doc,))
     c.execute("delete from linkdone where doc=?", (doc,))
+    c.execute("delete from unresolved where doc=?", (doc,))
+    c.execute("delete from unresdone where doc=?", (doc,))
     c.execute("delete from fts where rowid in (select id from secs where doc=?)", (doc,))
     c.execute("delete from secs where doc=?", (doc,))
     c.execute("delete from docs where id=?", (doc,))
@@ -370,21 +382,114 @@ def resolve(raw, doc_path):
     return None
 
 
-def add_links(c, doc, path, text):
-    """Record every reference in the document that resolves to a real file or folder."""
-    rows, seen = {}, {}
+UNRES_EXTS = {".md", ".markdown", ".rst", ".org"}
+_GLOBBY = re.compile(r"[*?{}<>$|\\]|\.\.\.|…")
+
+
+def path_like(raw, markdown=False):
+    """Is an unresolved reference worth keeping as 'a path that isn't there'? A markdown link's target, or a token
+    with a slash that reads as a file path: it starts at ~, / or ./, ends in a folder slash, or its last part has an
+    extension ("and/or", "TP/FP" and "3/5" don't). URLs, anchors, globs, placeholders and paths outside the home
+    folder (/usr/bin, /dev/null: shell talk) are left out."""
+    r = raw.strip().strip("'\"").rstrip(".,;:)").split("#")[0]
+    r = re.sub(r":\d+(?:[-:]\d+)*$", "", r)
+    if not r or "://" in r or r.startswith(("mailto:", "#")) or len(r) > 400 or " " in r or _GLOBBY.search(r):
+        return False
+    if r.startswith("/") and not r.startswith(HOME + "/"):
+        return False
+    if markdown:
+        return True
+    if "/" not in r.strip("/"):
+        return False
+    return r.startswith(("~", "/", "./", "../")) or r.endswith("/") or \
+        bool(re.search(r"\.[A-Za-z][A-Za-z0-9]{0,6}$", r.rsplit("/", 1)[-1]))
+
+
+def ref_how(raw, markdown=False):
+    """'anchored' for a reference that names one place: a markdown link (relative to its own document), an absolute
+    or ~ path, a ./ or ../ path to a file with an extension; 'loose' for a bare relative path, which is often written from a repo root or another
+    project and so may exist somewhere sieve can't place it."""
+    r = raw.strip().strip("'\"").split("#")[0]
+    if markdown or r.startswith(("/", "~")):
+        return "anchored"
+    # ./x and ../x with a file extension; without one they are mostly code import specifiers ('../ipc/guard')
+    if r.startswith(("./", "../")) and re.search(r"\.[A-Za-z][A-Za-z0-9]{0,6}$", r.rstrip("/").rsplit("/", 1)[-1]):
+        return "anchored"
+    return "loose"
+
+
+def add_links(c, doc, path, text, links=True):
+    """Record every reference in the document that resolves to a real file or folder, and, apart, the path-like
+    ones that don't (markdown links and slashed paths, see path_like): a reference that can't be resolved is
+    reported as unresolved, never dropped. links=False records only the unresolved ones (a backfill)."""
+    rows, seen, unres = {}, {}, {}
+    prose = os.path.splitext(path)[1].lower() in UNRES_EXTS       # data and logs list paths, they don't cite them
     for n, line in enumerate(text.splitlines(), 1):
         if "/" not in line and "." not in line:
             continue
-        for rx in _LINK_RES:
+        for i, rx in enumerate(_LINK_RES):
             for m in rx.finditer(line):
                 raw = m.group(1)
                 if raw not in seen:
                     seen[raw] = resolve(raw, path)
                 if seen[raw]:
                     rows[(n, seen[raw])] = (doc, n, raw, seen[raw], line.strip()[:300])
-    c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", rows.values())
-    c.execute("insert or replace into linkdone(doc) values(?)", (doc,))
+                elif prose and path_like(raw, markdown=i == 0):
+                    unres[(n, raw.strip().rstrip(".,;:)"))] = (doc, n, raw, line.strip()[:300], ref_how(raw, i == 0))
+    # a token the markdown or backtick pattern resolved on this line is not also missing as a bare-path fragment
+    unres = {k: v for k, v in unres.items() if not any(k[1] in r[2] and k[0] == r[1] for r in rows.values())}
+    if links:
+        c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", rows.values())
+        c.execute("insert or replace into linkdone(doc) values(?)", (doc,))
+    c.executemany("insert into unresolved(doc,line,raw,ctx,how) values(?,?,?,?,?)", unres.values())
+    c.execute("insert or replace into unresdone(doc) values(?)", (doc,))
+
+
+def missing_refs(c, path):
+    """References in the document to paths that aren't there now: the unresolved ones kept at index time, plus
+    resolved links whose target has since gone. Each: (line, raw, context, how, guess, n_same_name); how is
+    'anchored' (names one place, so it is missing there) or 'loose' (a bare relative path sieve couldn't place:
+    possibly written from elsewhere, not proof of a missing file); guess is an indexed file with the same name
+    elsewhere (unconfirmed: 'moved to?'), chosen only when its name is unique in the index or it shares the
+    reference's last two path parts."""
+    doc = c.execute("select id from docs where path=?", (path,)).fetchone()
+    if not doc:
+        return []
+    out, seen = [], set()
+    for line, raw, ctx, how in c.execute("select line, raw, ctx, how from unresolved where doc=? order by line", doc):
+        if raw not in seen:
+            seen.add(raw)
+            out.append((line, raw, ctx, how or ref_how(raw)))
+    for line, raw, tgt, ctx in c.execute("select line, raw, target, ctx from links where doc=? order by line", doc):
+        if raw not in seen and not os.path.exists(tgt):
+            seen.add(raw)
+            out.append((line, raw, ctx, "anchored"))         # it resolved when indexed: it was there
+    return [(line, raw, ctx, how) + moved_guess(c, raw, path) for line, raw, ctx, how in out]
+
+
+def moved_guess(c, raw, path):
+    """(best same-name candidate or None, how many indexed files share the name)."""
+    r = raw.strip().strip("'\"").rstrip(".,;:)/").split("#")[0]
+    r = re.sub(r":\d+(?:[-:]\d+)*$", "", r)
+    base = os.path.basename(r)
+    if not base or base in (".", ".."):
+        return None, 0
+    pat = "%/" + base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    cands = [p for (p,) in c.execute("select path from docs where path like ? escape '\\'", (pat,))
+             if os.path.basename(p) == base and p != path and os.path.exists(p)]
+    if not cands:
+        return None, 0
+    want = [x for x in r.split("/") if x not in ("", ".", "..", "~")]
+
+    def shared(p):
+        got, k = p.split("/"), 0
+        while k < min(len(got), len(want)) and got[-1 - k] == want[-1 - k]:
+            k += 1
+        return k
+    best = max(cands, key=lambda p: (shared(p), os.path.getmtime(p)))
+    if len(cands) == 1 or shared(best) >= 2:
+        return best, len(cands)
+    return None, len(cands)
 
 
 def _scan(d):

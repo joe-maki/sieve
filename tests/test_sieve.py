@@ -161,6 +161,100 @@ class Collection(unittest.TestCase):
                          os.path.join(self.root, "exp-a"))
 
 
+class Unresolved(unittest.TestCase):
+    """References whose target is missing are kept apart from links and reported, never dropped as clean."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = os.path.realpath(cls.tmp.name)
+        r = cls.root = os.path.join(t, "work")
+        cls.keep = write(r, "exp/keep.md", "# Keep\n")
+        write(r, "elsewhere/moved/PLAN-unique-2026.md", "# Moved plan\n")
+        for d in ("a", "b"):
+            write(r, f"{d}/README.md", "# readme\n")
+        cls.doc = write(r, "notes/SUMMARY.md", "\n".join([
+            "# Summary",
+            "Old plan: [plan](../exp/PLAN-unique-2026.md) and [readme](../gone/README.md).",
+            f"Worktree at {t}/work-removed-branch and kept at `../exp/keep.md`.",
+            "Code in `src/app/main.ts` and `../ipc/guard`; and/or TP/FP 3/5; https://x.org/a/b.md; `runs/*/x.md`",
+            "Shell talk: /usr/bin/env.",
+        ]) + "\n")
+        write(r, "data/list.json", json.dumps({"files": ["../nope/a.md", "missing/b.md"]}))
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def rows(self):
+        return sorted(self.c.execute("select raw, how from unresolved u join docs d on d.id=u.doc where d.path=?",
+                                     (self.doc,)).fetchall())
+
+    def test_kept_apart_and_classified(self):
+        got = dict(self.rows())
+        self.assertEqual(got.get("../exp/PLAN-unique-2026.md"), "anchored")          # a markdown link
+        self.assertEqual(got.get("../gone/README.md"), "anchored")
+        self.assertEqual(got.get(f"{self.t}/work-removed-branch"), "anchored")      # an absolute path
+        self.assertEqual(got.get("src/app/main.ts"), "loose")                       # written from a repo root?
+        self.assertEqual(got.get("../ipc/guard"), "loose")                          # an import specifier
+        for noise in ("and/or", "TP/FP", "3/5", "https://x.org/a/b.md", "runs/*/x.md", "/usr/bin/env",
+                      "../exp/keep.md"):
+            self.assertNotIn(noise, got)          # not paths, outside home (the test's home), globs, or resolved
+        n = self.c.execute("select count(*) from unresolved u join docs d on d.id=u.doc where d.path like ?",
+                           ("%.json",)).fetchone()[0]
+        self.assertEqual(n, 0)                                                      # data lists paths, doesn't cite
+
+    def test_missing_refs_and_guess(self):
+        miss = {m[1]: m for m in core.missing_refs(self.c, self.doc)}
+        plan = miss["../exp/PLAN-unique-2026.md"]
+        self.assertEqual(plan[4], os.path.join(self.root, "elsewhere/moved/PLAN-unique-2026.md"))   # unique name
+        self.assertIsNone(miss["../gone/README.md"][4])           # a common name shared by others: no guess
+        self.assertEqual(miss["../gone/README.md"][5], 2)
+        os.remove(self.keep)                                       # resolved when indexed, gone now
+        try:
+            miss = {m[1]: m for m in core.missing_refs(self.c, self.doc)}
+            self.assertEqual(miss["../exp/keep.md"][3], "anchored")
+        finally:
+            write(self.root, "exp/keep.md", "# Keep\n")
+
+    def test_backfill_and_drop(self):
+        before = self.rows()
+        self.c.execute("delete from unresolved")
+        self.c.execute("delete from unresdone")
+        self.assertGreaterEqual(core.sync_links(self.c), 1)
+        self.assertEqual(self.rows(), before)
+        n_links = self.c.execute("select count(*) from links").fetchone()[0]
+        self.assertEqual(core.sync_links(self.c), 0)                # done: nothing read again
+        self.assertEqual(self.c.execute("select count(*) from links").fetchone()[0], n_links)   # no duplicates
+        doc = self.c.execute("select id from docs where path=?", (self.doc,)).fetchone()[0]
+        core.drop(self.c, doc)
+        self.assertEqual(self.c.execute("select count(*) from unresolved where doc=?", (doc,)).fetchone()[0], 0)
+        core.build(self.c, verbose=False)
+        self.assertEqual(self.rows(), before)
+
+    def test_lineage_prints_missing(self):
+        import io, contextlib
+        from sieve import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.cmd_lineage(self.c, self.doc)
+        o = out.getvalue()
+        self.assertIn("cites 3 paths missing now", o)
+        self.assertIn("moved to? ", o)
+        self.assertIn("(unconfirmed)", o)
+        self.assertIn("2 relative paths sieve couldn't place", o)
+
+
 if __name__ == "__main__":
     unittest.main()
 
