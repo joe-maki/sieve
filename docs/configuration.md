@@ -37,6 +37,8 @@
 | `misses_log` | path of the miss log |
 | `routes`, `routes_store`, `routes_transcripts`, `routes_exclude` | see [routes.md](routes.md) |
 | `cartographer` | see [cartographer.md](cartographer.md) |
+| `missing_refs_skip` | documents whose missing references `lineage` and `stale` don't report, for folders that quote other documents (judge packets, say). Each entry is an fnmatch glob on the full path (`"~/work/eval/packets/*"`) or plain path parts matched as whole folder names anywhere (`"packets"`, `"w2/packets"`). Default `[]` |
+| `worktrees` | prototype, default `false`. `true`: git worktrees of repos under the roots are indexed too, but only their documents that differ from the trunk's copy at the same path, plus new ones; `find` and `stale` flag a trunk document whose worktree copy is newer (`⚑ a worktree (branch) has a newer copy`) or whose folder holds newer worktree-only documents; the graph gets a `worktree` node, `variantOf` (prov:alternateOf) the trunk. Each refresh re-compares the worktree files with the trunk (measured +0.2 s on one worktree) |
 
 ## Files sieve writes
 

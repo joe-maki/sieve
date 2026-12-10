@@ -58,6 +58,7 @@ document you will rely on; skip the rest. The table says why.
 | a status or count claim ("0 acquired", "28 books", "not started") | `sieve stale FILE` puts the claim beside the folders it cites (file counts, last change) and newer documents; check before passing it on |
 | a claim that a decision or ruling is still owed / open | find the newest handoff, rulings or decisions file for that work and check it there first: rulings are often recorded after the plan that asked for them |
 | ⚑ status flags on a top hit | read the flagged line; look for the newer document |
+| `⚑ cites N paths missing now` (from `lineage` or `stale`) | the cited file or folder is gone from where the document says, so a claim resting on it is unchecked. `moved to? X` is a guess: open X before you rely on it. No such line doesn't mean every reference was checked: bare relative paths aren't |
 | the newest of the top 30 (header) is newer than what you were going to cite | open it: it may supersede your top hit |
 | nothing recent on a status question | that is the answer: report the last activity date |
 | only data files (JSON, YAML) | reword toward the prose such a write-up would use |
@@ -131,8 +132,8 @@ wordings that all describe the same facet are one wording, as far as breadth goe
 sieve find "user's words" "technical wording" "write-up wording" "concrete guess" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent]
 sieve show FILE LINE        # the section a hit points at (or `sieve show FILE '#N'`, section N)
 sieve tree FILE             # outline: section numbers, lines, titles
-sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words
-sieve stale FILE            # its claims beside the disk; newer docs in its folder and elsewhere; newer citers
+sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words, cited paths missing now
+sieve stale FILE            # its claims beside the disk; newer docs in its folder and elsewhere; newer citers; cited paths missing now
 sieve gaps "w1" "w2" ... --transcript auto   # what matched but you never read; summaries missing its numbers
 sieve carto related "w1" "w2" ...   # documents in OTHER projects linked to where find's top 15 sit
 ```
@@ -156,7 +157,8 @@ each row's document. **Read the rows, then open only those whose quoted link fit
 1 row in 5 is useful, and choosing by the quoted lines opens about 4 of 15 rows and gets about three quarters of
 the useful ones. Rows whose link is only a path, a log line or a dependency pin are usually not worth opening.
 On a plain topic question skip it: `find` alone usually suffices. It reads the graph built by
-`sieve carto build` (rerun that if the graph is old).
+`sieve carto build`; its first line says how old the graph is, and `⚑ stale` means links made since are missing
+from it (rerun `sieve carto build` when that matters).
 
 Each result carries a tag such as `near-data · data: 2 cited, 51 beside · cited by 4`:
 - `near-data`: cites data files or sits in a folder holding them. A place to verify, not proof of correctness.

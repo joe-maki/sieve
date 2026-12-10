@@ -9,9 +9,10 @@ sieve find "wording" ["another wording" ...]   ranked documents, best sections, 
                           next steps this result calls for (lineage on hubs, stale on moved-on docs, gaps),
                           and the next best results grouped by area. --recent: the 50 most relevant, newest first
 sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
-                          citation path to data, status words
+                          citation path to data, status words, and paths it cites that are missing now
 sieve stale FILE          is it still true on disk? its count and status claims beside the folders it cites,
-                          newer documents in its folder and elsewhere on its topic, newer documents citing it
+                          newer documents in its folder and elsewhere on its topic, newer documents citing it,
+                          and paths it cites that are missing now
 sieve gaps "w1" "w2" ... --transcript auto
      -n 25  --pool 60  --seen PATH[:A-B] ...  --in PATH_PART  --since YYYY-MM-DD  --data  --json FILE
                           matching sections the agent never read (from what its tool calls returned),
@@ -58,3 +59,12 @@ Example `find` result:
    :41  Load test > Results
       …p95 «latency» rose to 840 ms at 200 «concurrent» users; the «timeout» errors came from the pool…
 ```
+
+**Paths missing now** (`lineage`, `stale`): `⚑ cites N paths missing now`, one line each, counts only references
+that name one place: a markdown link, an absolute or `~` path, or a `./` / `../` path to a file. Bare relative paths
+(`src/app/main.ts`) are often written from a repo root or another project; sieve keeps them as unresolved but never
+reports them missing and never counts them as checked. `→ moved to? X (unconfirmed guess)` names an indexed file of
+the same name elsewhere (unique in the index, or sharing the last two path parts); it is a guess, often a file that
+was cited from another base rather than moved. A path on another machine (a remote host's `~/…`) also shows as
+missing. Prose documents only (`.md`, `.rst`, `.org`); `missing_refs_skip` in the config silences folders that quote
+other documents. The first refresh after upgrading reads every prose document once (about 20 s on 16k documents).

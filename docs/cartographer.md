@@ -6,7 +6,10 @@ A graph of what lives under the roots, built from the disk and the index alone (
 `sieve cartographer build` writes it as a [JSON Graph Format v2](https://jsongraphformat.info/) file
 (`cartographer.json`, beside the index); the other subcommands read it, and any JGF reader can too.
 `export --graphml FILE` writes GraphML for viewers such as Gephi, yEd and Cytoscape. It is not rebuilt
-automatically: rerun `build` after the index changes.
+automatically: rerun `build` after the index changes. `related` and `units` say how old it is on their first line
+(read from the index, no file walk): when it was built, how many top-level units have documents changed since, new
+folders it has no unit for, units gone from disk. They add `⚑ stale … using it anyway` when any unit is gone, a
+folder is new, 10 % or more of the units changed, or the graph is a week old; the stale graph is still used.
 
 **Units** come from folder markers. A folder with its own `.git` and local commits is a `repo`; a clone whose
 history holds no local commit is `vendored` (recorded even when `skip_dir_names` keeps it out of the index); a
