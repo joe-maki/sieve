@@ -10,7 +10,7 @@ sieve sends nothing anywhere; everything it writes stays in the files listed in 
   includes sieve's output and the wide-cast packets (folder names, titles, extracts and passages), which Claude
   subagents read.
 - `sieve routes learn` reads your Claude Code transcripts but stores only find wordings, document paths, hashes,
-  times and session ids, never message text. `sieve carto learn` stores script paths, times and session ids,
+  times and session ids, never message text. `scribe map learn` (formerly `sieve carto learn`) stores script paths, times and session ids,
   never a command's arguments.
 - To remove what sieve keeps, delete the files: `routes.jsonl` and `routes.cursor.json`, `runs.jsonl` and
   `runs.cursor.json`, `misses.jsonl`,

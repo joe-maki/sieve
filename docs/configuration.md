@@ -36,7 +36,8 @@
 | `usage_log_queries` | `false` keeps counts but drops wordings and shown documents from the usage log; also turns routes off |
 | `misses_log` | path of the miss log |
 | `routes`, `routes_store`, `routes_transcripts`, `routes_exclude` | see [routes.md](routes.md) |
-| `cartographer` | see [cartographer.md](cartographer.md) |
+| `records_graphs` | JSON Graph Format exports of a record keeper's records ([records.md](records.md)). Default: scribe's `~/.cache/scribe/graph.json` when it exists, under your own config only (a test config that sets nothing sees none) |
+| `records_skip_owned` | default `true`: don't index the folders an export says its keeper owns (records, pages, review) |
 | `missing_refs_skip` | documents whose missing references `lineage` and `stale` don't report, for folders that quote other documents (judge packets, say). Each entry is an fnmatch glob on the full path (`"~/work/eval/packets/*"`) or plain path parts matched as whole folder names anywhere (`"packets"`, `"w2/packets"`). Default `[]` |
 | `worktrees` | prototype, default `false`. `true`: git worktrees of repos under the roots are indexed too, but only their documents that differ from the trunk's copy at the same path, plus new ones; `find` and `stale` flag a trunk document whose worktree copy is newer (`⚑ a worktree (branch) has a newer copy`) or whose folder holds newer worktree-only documents; the graph gets a `worktree` node, `variantOf` (prov:alternateOf) the trunk. Each refresh re-compares the worktree files with the trunk (measured +0.2 s on one worktree) |
 
@@ -51,8 +52,6 @@ All beside the index in `~/.cache/sieve/` unless configured elsewhere:
 | `misses.jsonl` | one line per `sieve miss`: the question, documents, reason and cause, the session's find wordings and wide runs, and per document whether it exists, is indexed, was shown, and its rank now |
 | `wide/<run>/` | one folder per wide cast: question, wordings and baseline (`run.json`), map, shelf, passages, briefs, the subagents' picks, `result.json` |
 | `routes.jsonl`, `routes.cursor.json` | see [routes.md](routes.md) |
-| `cartographer.json` | the graph, in JSON Graph Format v2: units, edges with evidence and dates, communities and roles. `sieve cartographer build` rebuilds it |
-| `runs.jsonl`, `runs.cursor.json` | script runs seen in Claude Code transcripts: which script, when, which session (never its arguments). See [cartographer.md](cartographer.md) |
 
 sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
 writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300

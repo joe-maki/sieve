@@ -8,8 +8,10 @@ that teaches the agent to use them.**
 - **A search index** (the `sieve` command) over the folders you choose: markdown, HTML, YAML, TOML, JSON and text.
   A search returns ranked sections, and each result is tagged with where its document sits: beside the data it
   describes, or summarising other documents.
-- **A map of your projects** (`sieve carto`): which projects, studies, tools and notes cite, import or copy from
-  which, so related work in another project can be found even when it shares no words with the question.
+- **Records beside the results**: when a record keeper (scribe, a separate tool) exports
+  its record graph, `find` shows the checked records on the question first (a RECORDED block) and tags each result
+  that records cite with their live state. The project map that used to live here (`sieve carto`) moved into
+  scribe as `scribe map` / `scribe related`, where it is joined with the records.
 - **A Claude Code skill** that tells the agent when to search, how to word a search, and which check to run
   before trusting what it found.
 
@@ -37,7 +39,6 @@ pipx install git+https://github.com/joe-maki/sieve      # or: uv tool install gi
 sieve init ~/projects ~/notes                            # the folders to index; builds the index (a minute or so)
 sieve install-skill                                      # the Claude Code skill, plus a block in ~/.claude/CLAUDE.md
                                                          # saying when to load it
-sieve carto build                                        # the project map (seconds)
 sieve doctor                                             # checks Python, FTS5, config, roots, index and skill
 ```
 
@@ -60,18 +61,18 @@ found, or you want the optional session hooks, see [docs/install.md](docs/instal
 4. **Wider.** For surveys, `sieve wide` prepares three short lists (the threads of work, the documents in the
    chosen threads, the best passages) and a small subagent the agent launches picks from each, reaching facets
    nobody thought to search. `gaps` lists what matched but was never read.
-5. **Map.** `sieve carto build` turns folders into units (repos, projects, studies, notes, tools) and links,
-   imports and copies into edges. `sieve carto related` lists documents in other projects linked to a starting
-   point, each with the quoted line where the link is made, so the agent opens only the rows that fit.
+5. **Records.** If a record keeper exports a record graph ([records.md](docs/records.md)), `find` prints the
+   records that match the question before the results, and tags results that records cite. sieve never indexes
+   the keeper's own folders: what they say arrives checked, in the block, not as documents that mention
+   everything and rank first.
 6. **Skill.** The skill ties it together: several wordings per question, the right check for the question
    (status, audit, survey, who-else-used), and a stated miss rather than a guess.
 
-More: [docs/how-it-works.md](docs/how-it-works.md), [docs/cartographer.md](docs/cartographer.md).
+More: [docs/how-it-works.md](docs/how-it-works.md), [docs/records.md](docs/records.md).
 
 ## Behind the scenes
 
-- **The index keeps itself current.** `find` and the other commands re-index changed files as they run. The
-  project map is rebuilt only when you run `sieve carto build`.
+- **The index keeps itself current.** `find` and the other commands re-index changed files as they run.
 - **A local usage log** records each call (command, wordings, documents shown) in `~/.cache/sieve/usage.jsonl`, so
   misses can be studied later. It can be turned off or kept to counts only.
 - **With the optional hooks**, sieve reads Claude Code's transcripts after each turn and records which documents
@@ -112,7 +113,7 @@ And what it doesn't do:
 | [install.md](docs/install.md) | install options, when `sieve` won't run, the session hooks |
 | [commands.md](docs/commands.md) | every command and flag, with an example result |
 | [how-it-works.md](docs/how-it-works.md) | sections, wordings, lineage, datasets, units of work, wide cast, misses |
-| [cartographer.md](docs/cartographer.md) | the project map: units, roles, edges, tools, runs, related, hubs |
+| [records.md](docs/records.md) | records another tool keeps (scribe): the RECORDED block, hit tags, owned folders |
 | [routes.md](docs/routes.md) | what each search led to, learned from Claude Code transcripts |
 | [configuration.md](docs/configuration.md) | config keys and the files sieve writes |
 | [privacy.md](docs/privacy.md) | what sieve keeps, what leaves your machine, how to delete it |

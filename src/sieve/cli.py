@@ -10,14 +10,7 @@
                                        what each find led to, from Claude Code transcripts (capture only)
   sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]  /  sieve miss --list
                                        log a document an answer missed (sieve fills in the session's finds)
-  sieve cartographer build | units [PATH] [--depth N] | hop NODE [-n N] [--fine] | hubs | report | export --graphml F
-                    | tools [PATH|WORDS] [--sort cited|runs|recent] | learn [--full]
-                    | related ["wording" ...] [--from UNIT ...] [--users | --sources] [-n 15]
-                                       a graph of projects, studies, components, notes and tools: hubs, bridges,
-                                       neighbours; related = documents in other projects linked to where find's
-                                       answers sit (who else used X, what came before); learn records script runs
-                                       from transcripts (metadata only)
-                                       (`carto` for short; stored as JSON Graph Format)
+  sieve carto ...                      moved to scribe (2026-12-14): `scribe map ...`
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
   sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
                                        one level wider for surveys: thread map → shelf → bridge wordings, each
@@ -104,6 +97,14 @@ def cmd_find(c, a):
         act[p] = (ta[0], ta[1][0]) if ta else None
     if a.recent:            # the 50 most relevant, newest first by the document's own date (a busy shared
         pool = sorted(pool[:50], key=lambda r: r[1], reverse=True)   # folder would float everything in it)
+    from . import records as RC
+    try:
+        recs = RC.load()
+    except Exception:                                 # a broken export must never break find
+        recs = RC.Records({}, [])
+    rblock = RC.block(recs, a.queries, [r[0] for r in pool[:max(a.n, 15)]])
+    if rblock:
+        print("\n".join(rblock) + "\n")
     now = datetime.datetime.now().timestamp()
     top30 = ranked[:30]                     # newest among the relevant, not among everything that shares a word
     newest = sorted(top30, key=lambda r: r[1], reverse=True)[:3]
@@ -140,6 +141,9 @@ def cmd_find(c, a):
             else:
                 extra.append(f"folder last active {core.day(ta[1])}")
         extra += worktree_notes(path, mt, wt_newer, wt_copy)
+        rt = RC.tag(recs, path)
+        if rt:
+            extra.append(rt)
         print(f"   [{core.tag(lin)}{' · ' + ' · '.join(extra) if extra else ''}]")
         for crumb, title, line, snip, num in ss[:2]:
             print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
@@ -160,7 +164,8 @@ def cmd_find(c, a):
         print("   'where are we on X'? → rerun with --recent (the most relevant, newest first)")
     print("   survey, multi-part question, or output you cut? before answering → sieve gaps " + " ".join(_quote(q) for q in a.queries) + " --transcript auto")
     # what was shown, in display order, with the section lines printed: the raw material for routes
-    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale)}, "returned": returned}
+    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale), "recorded": max(0, len(rblock) - 1)},
+            "returned": returned}
 
 
 def print_missing(c, path, cap=8):
@@ -461,26 +466,8 @@ def main(argv=None):
     ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code Stop or SessionEnd hook "
                     "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
-    te = sp.add_parser("cartographer", aliases=["carto"],
-                       help="graph of projects, studies, components, notes and tools: hubs, bridges, hops")
-    te.add_argument("action", choices=["build", "units", "hop", "hubs", "tools", "report", "export", "learn",
-                                       "related"])
-    te.add_argument("target", nargs="*", help="units: folder to start from; hop: a unit (path, id or unique part); "
-                    "tools: a unit to list the tools of, or words to match; related: one or more wordings")
-    te.add_argument("--sort", choices=["cited", "runs", "recent"], default="cited", help="tools: order")
-    te.add_argument("--full", action="store_true", help="learn: re-read every transcript")
-    te.add_argument("-n", type=int, default=15, help="how many rows")
-    te.add_argument("--depth", type=int, default=2, help="units: levels to show")
-    te.add_argument("--fine", action="store_true", help="hop: unit-level edges instead of project level")
-    te.add_argument("--from", dest="start", action="append", help="related: start from this unit (repeatable) "
-                    "instead of find's top results; the wordings then only pick each neighbour's document")
-    dg = te.add_mutually_exclusive_group()
-    dg.add_argument("--users", dest="direction", action="store_const", const="users",
-                    help="related: only units that cite the start (who used or built on it)")
-    dg.add_argument("--sources", dest="direction", action="store_const", const="sources",
-                    help="related: only units the start cites (what it built on)")
-    te.add_argument("--graphml", help="export: write GraphML here (the canonical file is already JSON Graph Format)")
-    te.add_argument("--level", choices=["top", "unit", "all"], default="top", help="export: which nodes and edges")
+    te = sp.add_parser("cartographer", aliases=["carto"], help="moved to scribe: `scribe map ...`")
+    te.add_argument("rest", nargs=argparse.REMAINDER)
     from .misses import CAUSES
     mi = sp.add_parser("miss", help="log a document an answer missed, for later test cases")
     mi.add_argument("question", nargs="?", help="the user's question, verbatim")
@@ -511,41 +498,9 @@ def main(argv=None):
         if a.action == "misses":
             return routes.misses(a.days)
         return routes.stats() if a.action == "stats" else routes.eval_(a.json)
-    if a.cmd in ("cartographer", "carto"):          # no usage row: cartographer reads its own file
-        from .cartographer import commands as TC, store as TS
-        if a.action == "build":
-            c, _ = core.connect()
-            TS.build(c)
-            return 0
-        if a.action == "learn":
-            from .cartographer import runs
-            runs.learn(a.full)
-            return 0
-        g = TS.load()
-        if a.action == "related":
-            if not a.target and not a.start:
-                raise SystemExit('cartographer related: give wordings, e.g. "shared-lib" "shared lib used by", '
-                                 'or --from UNIT')
-            c, _ = core.connect()
-            return TC.cmd_related(c, g, a.target, a.n, a.start, a.direction)
-        a.target = " ".join(a.target) if a.target else None
-        if a.action == "tools":
-            return TC.cmd_tools(g, a.target, a.n if a.n != 15 else 40, a.sort)
-        if a.action == "units":
-            c, _ = core.connect()
-            return TC.cmd_units(g, a.target, a.depth, c)
-        if a.action == "hop":
-            if not a.target:
-                raise SystemExit("cartographer hop: name a unit (a path, an id, or a unique part of a path)")
-            return TC.cmd_hop(g, a.target, a.n, a.fine)
-        if a.action == "export":
-            if not a.graphml:
-                raise SystemExit(f"cartographer export: give --graphml FILE (the JSON Graph Format file is {TS.store_path()})")
-            from .cartographer import export
-            n, m = export.graphml(g, a.graphml, a.level)
-            print(f"cartographer: {n} nodes, {m} edges → {a.graphml}")
-            return 0
-        return TC.cmd_hubs(g, a.n) if a.action == "hubs" else TC.cmd_report(g, a.n)
+    if a.cmd in ("cartographer", "carto"):
+        raise SystemExit("the cartographer moved to scribe (2026-12-14): run `scribe map " + " ".join(a.rest) +
+                         "`. scribe reads this index; its map also holds scribe's records.")
     if a.cmd == "miss" and a.list:
         from . import misses
         return misses.listing(a.days)

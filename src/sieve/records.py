@@ -1,0 +1,252 @@
+"""Records another tool keeps about these documents (scribe's graph export), shown beside `find`'s results.
+
+sieve ranks documents. A record keeper such as scribe holds checked claims about them: a finding pinned to the lines
+it cites, whether those lines changed since, which page summarises it. scribe writes its record graph as JSON Graph
+Format (`scribe graph export`, and on every `scribe watch`); sieve reads it, never imports scribe, and never indexes
+records as documents. Two things come of it, both printed by `find` with no extra call:
+
+- **RECORDED block**, before the results: the records on the question. A record is shown when one of the wordings
+  matches all of its terms (the same porter stemming `find` uses, over the record's own text), or when it cites one of
+  the documents `find` returns. A page record that gathers them comes first, when its own text matches too.
+- **Hit tags**: a result that records cite says so (`recorded: F-117 ✓ · FL-104 open`), and a cite whose lines changed
+  since the record was checked shows ⚑ with the rule that fired.
+
+Config: `"records_graphs"`: paths of such exports (default: scribe's, `~/.cache/scribe/graph.json`, if it exists).
+"""
+import collections
+import json
+import os
+import re
+import sqlite3
+
+from . import core
+
+DEFAULT = ["~/.cache/scribe/graph.json"]
+_CACHE = {}
+
+
+class Rec:
+    __slots__ = ("id", "kind", "headline", "status", "checks", "text", "page", "members", "cites", "path", "line")
+
+    def __init__(self, m):
+        self.id = m.get("record")
+        self.kind = m.get("kind") or ""
+        self.headline = m.get("headline") or ""
+        self.status = m.get("status")
+        self.checks = m.get("checks")          # None: the export was written without checks
+        self.text = m.get("text") or self.headline
+        self.page = m.get("page")
+        self.members = m.get("members") or []
+        self.cites = []                        # [(abs path, lines)]
+        self.path, self.line = m.get("path"), m.get("line")
+
+
+class Records:
+    def __init__(self, recs, meta, cases=None):
+        self.recs = recs                       # id → Rec
+        self.meta = meta                       # [(export path, metadata)]
+        cases = cases or {}
+        self.cases = cases.get("records") or {}           # rid → [[case id, class, stage, clues]]: suspected errors
+        self.path_cases = cases.get("paths") or {}        # abs path → same, for cases about a document
+        self.by_path = collections.defaultdict(list)
+        for r in recs.values():
+            for p, ln in r.cites:
+                self.by_path[p].append((r.id, ln))
+        self.page_of = collections.defaultdict(list)
+        for r in recs.values():
+            for m in r.members:
+                self.page_of[m].append(r.id)
+        self._db = None
+
+    def __bool__(self):
+        return bool(self.recs)
+
+    # ---- matching, with find's own stemmer ----
+    def _fts(self):
+        if self._db is None:
+            db = sqlite3.connect(":memory:")
+            db.execute("create virtual table r using fts5(rid unindexed, head, body, tokenize='porter unicode61')")
+            db.executemany("insert into r values (?,?,?)", [(r.id, r.headline, r.text) for r in self.recs.values()])
+            self._db = db
+        return self._db
+
+    def match(self, wordings, share=0.6):
+        """{id: [rank under each wording]} for records holding most of a wording's terms: at least `share` of them
+        (all of a one- or two-term wording), ranked by the share held, then by BM25 over all the terms."""
+        out = {}
+        db = self._fts()
+        for q in wordings:
+            words = list(dict.fromkeys(w.strip('"').replace('"', "") for w in re.findall(r'"[^"]+"|[\w\'-]+', q)))
+            words = [w for w in words if w]
+            if not words:
+                continue
+            held = collections.Counter()
+            for w in words:
+                try:
+                    held.update(rid for (rid,) in db.execute("select rid from r where r match ?", ('"%s"' % w,)))
+                except sqlite3.Error:
+                    continue
+            need = len(words) if len(words) <= 2 else max(2, -(-int(share * 100 * len(words)) // 100))
+            keep = {rid: k for rid, k in held.items() if k >= need}
+            if not keep:
+                continue
+            try:
+                order = [rid for (rid,) in db.execute("select rid from r where r match ? order by bm25(r, 4.0, 1.0)",
+                                                      (" OR ".join('"%s"' % w for w in words),))]
+            except sqlite3.Error:
+                order = sorted(keep)
+            pos = {rid: i for i, rid in enumerate(order)}
+            for i, rid in enumerate(sorted(keep, key=lambda r: (-keep[r], pos.get(r, 10 ** 6)))):
+                out.setdefault(rid, []).append(i)
+        return out
+
+    # ---- labels ----
+    def state(self, rid):
+        r = self.recs.get(rid)
+        if r is None:
+            return "?"
+        if r.checks is None:
+            return "unchecked"
+        st = "✓" if not r.checks else "⚑ " + ", ".join(r.checks[:2])
+        cs = self.cases.get(rid) or []
+        return st + (" (⚠ " + ", ".join(f"{c[0]} {c[1]}" for c in cs[:2]) + " open)" if cs else "")
+
+    def ident(self, rid, width=90):
+        r = self.recs[rid]
+        h = r.headline if len(r.headline) <= width else r.headline[:width - 1] + "…"
+        return f"{rid} · {h} · {r.kind}" + (f" · {r.status}" if r.status else "") + f" · {self.state(rid)}"
+
+
+def paths():
+    """Configured exports; unset → scribe's default, but only under the user's own config (a test or replay config
+    that sets nothing sees no records)."""
+    cfgd = core.CFG.data.get("records_graphs")
+    if cfgd is None:
+        cfgd = DEFAULT if os.path.normpath(str(core.CFG.path)) == os.path.normpath(str(core.CONFIG_PATH)) else []
+    return [os.path.expanduser(p) for p in cfgd]
+
+
+def load(ps=None):
+    """Every configured export that exists, merged, with the open cases scribe keeps beside it (cases.json).
+    Cached per process by mtime."""
+    recs, meta, cases = {}, [], {}
+    for p in ps or paths():
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        key = (p, st.st_mtime)
+        if key not in _CACHE:
+            try:
+                with open(p) as fh:
+                    _CACHE[key] = json.load(fh)
+            except (OSError, ValueError):
+                continue
+        g = _CACHE[key].get("graph") or {}
+        nodes = g.get("nodes") or {}
+        local = {}
+        for nid, n in nodes.items():
+            m = n.get("metadata") or {}
+            if m.get("record"):
+                local[nid] = Rec(m)
+        for e in g.get("edges") or []:
+            if e.get("relation") == "cites" and e.get("source") in local:
+                local[e["source"]].cites.append((e["target"], (e.get("metadata") or {}).get("lines", "")))
+        for r in local.values():
+            recs.setdefault(r.id, r)
+        meta.append((p, g.get("metadata") or {}))
+        cp = os.path.join(os.path.dirname(p), "cases.json")       # scribe's open cases (suspected errors), if any
+        try:
+            cj = json.load(open(cp))
+            for k in ("records", "paths"):
+                for key, v in (cj.get(k) or {}).items():
+                    cases.setdefault(k, {}).setdefault(key, []).extend(v)
+        except (OSError, ValueError):
+            pass
+    return Records(recs, meta, cases)
+
+
+def owned_dirs(ps=None):
+    """Folders a record keeper owns (its records, pages, review files), from the exports' metadata. sieve does not
+    index them: what they say reaches find through the RECORDED block, checked, instead of as documents that mention
+    everything and rank first."""
+    out = set()
+    for p in ps or paths():
+        try:
+            with open(p) as fh:
+                m = (json.load(fh).get("graph") or {}).get("metadata") or {}
+        except (OSError, ValueError):
+            continue
+        out.update(os.path.normpath(d) for d in m.get("owned") or [])
+    return out
+
+
+def _short(p):
+    return p.replace(core.HOME, "~") if p else p
+
+
+def block(rs, wordings, result_paths, n=6):
+    """The RECORDED block's lines (empty when nothing applies)."""
+    if not rs:
+        return []
+    hits = rs.match(wordings)
+    cited = collections.OrderedDict()
+    for i, p in enumerate(result_paths):
+        for rid, _ in rs.by_path.get(p, []):
+            cited.setdefault(rid, i)
+    # fused like find: each wording that matches all of a record's terms adds 1/(60 + rank); citing a returned
+    # document adds the same for that document's rank
+    score = collections.Counter()
+    for rid, ranks in hits.items():
+        score[rid] += sum(1 / (core.RRF_K + r) for r in ranks)
+    for rid, i in cited.items():
+        score[rid] += 1 / (core.RRF_K + i)
+    pick = sorted(score, key=lambda r: (-score[r], r))
+    if not pick:
+        return []
+    # a page leads only when its own text matches a wording: pages gather many records, so one member matching
+    # (often through the cite route) would otherwise put a broad page first on unrelated questions
+    pages = collections.Counter()
+    for rid in pick:
+        for pg in rs.page_of.get(rid, []):
+            if pg in hits:
+                pages[pg] += 1
+        if rs.recs[rid].page and rid in hits:
+            pages[rid] += 2
+    top = pages.most_common(2)
+    shown_pages = [pg for pg, k in top if k * 2 >= top[0][1]]           # a second page only on a close match
+    rest = [r for r in pick if r not in shown_pages][:n]
+    when = max((m.get("written") or m.get("date") or "" for _, m in rs.meta), default="")
+    out = [f"RECORDED (scribe: checked claims; {len(pick)} record(s) on this; status as of {when.replace('T', ' ')[:16]})"
+           f" → scribe brief {' '.join(wordings[:1])!r}"]
+    for pg in shown_pages:
+        r = rs.recs[pg]
+        mem = [m for m in r.members if m in rs.recs]
+        flagged = sum(1 for m in mem if rs.recs[m].checks)
+        out.append(f"   page {rs.ident(pg, 80)} · {len(mem)} records under it" + (f", {flagged} ⚑" if flagged else "")
+                   + f"\n        {_short(r.page)}")
+    for rid in rest:
+        r = rs.recs[rid]
+        c = next(((p, ln) for p, ln in r.cites), None)
+        out.append(f"   {rs.ident(rid)}" + (f"\n        cites {_short(c[0])}" + (f":{c[1]}" if c[1] else "") if c else ""))
+    more = len(pick) - len(rest) - len([p for p in shown_pages if p in pick])
+    if more > 0:
+        out.append(f"   … {more} more: scribe brief / scribe related ID")
+    out.append("   a record wrong, stale or overstated against its source? file it, don't fix it: "
+               "scribe clue ID --class C --quote \"…\" -e PATH:A-B#refutes  (⚠ = a case is already open)")
+    return out
+
+
+def tag(rs, path, k=4):
+    """`recorded: F-117 ✓ · FL-104 open` for a result that records cite, else ''."""
+    if not rs:
+        return ""
+    ids = list(dict.fromkeys(rid for rid, _ in rs.by_path.get(path, [])))
+    doc = rs.path_cases.get(path) or []
+    warn = (" · ⚠ " + ", ".join(f"{c[0]} {c[1]}" for c in doc[:2]) + " open on this document") if doc else ""
+    if not ids:
+        return ("case:" + warn[2:]) if doc else ""
+    bits = []
+    for rid in ids[:k]:
+        bits.append(f"{rid} {rs.state(rid)}")
+    return "recorded: " + " · ".join(bits) + (f" · +{len(ids) - k}" if len(ids) > k else "") + warn

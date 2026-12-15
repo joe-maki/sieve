@@ -40,5 +40,5 @@
   its rank now for those wordings. "not shown this session; rank 140 now" means the wordings ranked it below what was
   shown; "shown by find" means it was shown and not used. Logged misses are test cases for changes to sieve.
 
-The project graph is described in [cartographer.md](cartographer.md), and what sieve learns from Claude Code
+The project graph moved to scribe (`scribe map`; its docs/map.md); records it keeps reach `find` as described in [records.md](records.md), and what sieve learns from Claude Code
 sessions in [routes.md](routes.md).

@@ -26,14 +26,9 @@ sieve miss "QUESTION" --doc PATH[:LINE] [--doc ...] [--why TEXT] [--cause CAUSE]
 sieve miss --list [--days N]
                           log a document an answer missed; sieve adds the session's finds and wide runs,
                           whether the document was shown, and where find ranks it now
-sieve cartographer build | units [PATH] [--depth N] | hop UNIT [-n N] [--fine] | hubs | report
-sieve cartographer export --graphml FILE [--level top|unit|all]        (`sieve carto` for short)
-sieve cartographer tools [UNIT|WORDS] [--sort cited|runs|recent] | learn [--full]
-sieve cartographer related ["wording" ...] [--from UNIT ...] [--users | --sources] [-n 15]
-                          a graph of the projects, studies, components, notes and tools under the roots:
-                          what each folder is, what links to what, hubs and bridges, which scripts are
-                          shared tools and how often they run; related: documents in other projects
-                          linked to where find's answers sit (cartographer.md)
+sieve carto ...           moved to scribe (2026-12-14): `scribe map ...` and `scribe related ...`, where the
+                          project map is joined with scribe's records. `find` shows those records itself
+                          (a RECORDED block and hit tags; records.md)
 sieve show FILE LINE|#N   the section holding that line, or section N
 sieve tree FILE           outline with section numbers, lines and word counts
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session

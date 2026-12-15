@@ -34,7 +34,7 @@ well and silently drops the rest. A facet nobody wrote a wording for can't be fo
 | **Before starting work**: "has this been done", planning | `find` with words for the work and for its result | the prior work found, or a stated miss |
 | **Survey**: "what do we know", "lay of the land", inventory, "pull together everything on X" | `find` once per facet (or one call with a wording per facet), then a **wide cast** (below), `lineage` on hubs, then read | which threads were read and which weren't |
 | **Audit**: "is X still true", "is this doc current" | `sieve stale` and `sieve lineage` on the document(s) | each claim set against what the disk and newer documents show |
-| **Usage or lineage**: "who else used / built on X", "what came before this", "what grew out of it" | `find`, then `sieve carto related` (see "Related work in other projects") | the other projects found, each with the document that shows how it links, or a stated miss |
+| **Usage or lineage**: "who else used / built on X", "what came before this", "what grew out of it" | `find`, then `scribe related` if the user has scribe (see "Related work in other projects"); without it, `sieve lineage` on the hits | the other projects found, each with the document that shows how it links, or a stated miss |
 
 **Dating a topic.** The newest document that *mentions* a topic is not the last activity *on* it: a plan can be
 quoted in a later survey while the plan's own folder hasn't changed in weeks. Date the topic by its own folder:
@@ -59,6 +59,8 @@ document you will rely on; skip the rest. The table says why.
 | a claim that a decision or ruling is still owed / open | find the newest handoff, rulings or decisions file for that work and check it there first: rulings are often recorded after the plan that asked for them |
 | ⚑ status flags on a top hit | read the flagged line; look for the newer document |
 | `⚑ cites N paths missing now` (from `lineage` or `stale`) | the cited file or folder is gone from where the document says, so a claim resting on it is unchecked. `moved to? X` is a guess: open X before you rely on it. No such line doesn't mean every reference was checked: bare relative paths aren't |
+| a **RECORDED** block above the results | `scribe brief "wording"` (the block names the call) before reading summaries: see "Recorded claims" below |
+| `recorded: F-117 ✓` (or `⚑ rule`) on a result | records cite this document; ⚑ means one of their checks fired (often: the cited lines changed since). `scribe related ID` for one record |
 | the newest of the top 30 (header) is newer than what you were going to cite | open it: it may supersede your top hit |
 | nothing recent on a status question | that is the answer: report the last activity date |
 | only data files (JSON, YAML) | reword toward the prose such a write-up would use |
@@ -135,30 +137,49 @@ sieve tree FILE             # outline: section numbers, lines, titles
 sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words, cited paths missing now
 sieve stale FILE            # its claims beside the disk; newer docs in its folder and elsewhere; newer citers; cited paths missing now
 sieve gaps "w1" "w2" ... --transcript auto   # what matched but you never read; summaries missing its numbers
-sieve carto related "w1" "w2" ...   # documents in OTHER projects linked to where find's top 15 sit
+scribe brief "topic words"           # what the records say: summary sentences, open items, live status, what isn't recorded yet
+scribe related ID | FILE | "w1" "w2" [--from UNIT]   # one graph: records, documents and projects linked to the start
 ```
+
+## Recorded claims (the RECORDED block)
+
+If the user runs scribe (a separate record keeper), some work is kept as **records**: findings, rulings, flags and
+chains, each pinned to the exact lines it cites, re-checked whenever those lines change. When records match the question, `find` prints a RECORDED block
+before the results: the page that summarises them, then the records, each with its live state (`✓` checks clean;
+`⚑ rule` a check fired) and its first cite.
+
+- **On a status, survey or "what do we know" question, run `scribe brief "wording"` next.** It gives the page's
+  summary sentences with the records each rests on, the open rulings and flags, and a list headed **Not recorded
+  yet**: write-ups in those projects that no record cites, or that changed after their cites were read. That list
+  is where the records stop: read those documents with sieve as usual.
+- **Records are claims, not evidence.** A `✓` record is a good map, and its cites are the evidence. For anything you
+  pass on, open the cited `path:lines`. A `⚑` record may be stale: read its cited lines before relying on it.
+- **Below record grain, go to the documents**: a table row, a procedure, a config value, a number a record doesn't
+  state, or work in projects the records don't cover.
+- No block means no record matched the wordings. It is not a miss: search as usual.
 
 ## Related work in other projects
 
-`sieve carto related` lists documents in **other** projects linked to a starting point: who used, cited or built
-on it, and what it built on. It finds what words can't (the answer shares no words with the search) and is an
+`scribe related` lists documents in **other** projects linked to a starting point: who used, cited or built
+on it, and what it built on. (It was `sieve carto related`; the map moved into scribe, which joins it with records.) It finds what words can't (the answer shares no words with the search) and is an
 addition to `find`, never a replacement. Each row shows the linked unit, the document to open (with its own title)
 and the quoted lines where the link is made.
 
 | The question | Run |
 |---|---|
-| names the thing: "who else used X", "what uses X" | `sieve carto related --from X --users "X" "other wording"` |
-| "what did X build on", "what came before X" | `sieve carto related --from X --sources "X" …` |
-| "what grew out of X" (lineage, both ways) | `sieve carto related --from X "X" …` (both directions; `→` X cites it, `←` it cites X) |
-| no clear starting unit | `sieve carto related "wording" "wording"` (starts from find's top 15) |
+| names the thing: "who else used X", "what uses X" | `scribe related "X" "other wording" --from X --users` |
+| "what did X build on", "what came before X" | `scribe related "X" … --from X --sources` |
+| "what grew out of X" (lineage, both ways) | `scribe related "X" … --from X` (both directions; `→` X cites it, `←` it cites X) |
+| no clear starting unit | `scribe related "wording" "wording"` (starts from find's top 15) |
+| a record or a file: "what rests on F-117", "who cites this report" | `scribe related F-117` / `scribe related PATH`: what it rests on, what rests on it, other records on the same files, documents elsewhere linking to them |
 
-`X` is a unit: a path, or a unique part of one (`sieve carto units` lists them). The wordings then only choose
+Wordings come before `--from`. `X` is a unit: a path, or a unique part of one (`scribe map units` lists them). The wordings then only choose
 each row's document. **Read the rows, then open only those whose quoted link fits the question**: measured, about
 1 row in 5 is useful, and choosing by the quoted lines opens about 4 of 15 rows and gets about three quarters of
 the useful ones. Rows whose link is only a path, a log line or a dependency pin are usually not worth opening.
-On a plain topic question skip it: `find` alone usually suffices. It reads the graph built by
-`sieve carto build`; its first line says how old the graph is, and `⚑ stale` means links made since are missing
-from it (rerun `sieve carto build` when that matters).
+On a plain topic question skip it: `find` alone usually suffices. It reads the map built by
+`scribe map build`; its first line says how old the map is, and `⚑ stale` means links made since are missing
+from it (rerun `scribe map build` when that matters). Rows also list the records citing into each project.
 
 Each result carries a tag such as `near-data · data: 2 cited, 51 beside · cited by 4`:
 - `near-data`: cites data files or sits in a folder holding them. A place to verify, not proof of correctness.
@@ -173,7 +194,8 @@ Check dates: old and new findings rank side by side.
 Say how far each claim you pass on was checked:
 
 - `verified-in-data`: the value was found as stated in a data or output file (path and key/line given).
-- `matches-record`: another document closer to the data states the same thing.
+- `matches-record`: another document closer to the data states the same thing. A `✓` scribe record counts here
+  (give its id and its cited `path:lines`); once you open those lines, label by what you found.
 - `source-only`: only the document itself says it; nothing underneath was found.
 - `contradicted`: a record says something different (both quoted).
 - `needs-computation`: the value could only be confirmed by computing from raw data, which this skill doesn't do.
@@ -192,6 +214,31 @@ It takes a second. sieve adds this session's finds and wide casts, whether the d
 `find` ranks it now, so you only give what it can't know. Add `--cause` when it's clear (`narrow-search`,
 `stale-doc`, `summary-not-source`, `output-cut`, `no-recency`, `out-of-scope`, `shown-not-read`, `other`).
 Logged misses are the test cases every later change to sieve is measured on; an unlogged miss is lost.
+
+## When a record, summary or document looks wrong: file a clue
+
+When something you read disagrees with its source, file a **clue** at once, before going on. That covers a scribe
+record or page sentence that says more or less than its cited lines, a number that differs from the data, a status
+a newer document overtakes, a document claim the disk contradicts, or a map link that's wrong. Also file one when
+the user pushes back on a claim. Don't fix it yourself, and don't edit the record or the document. The clue joins a
+**case**, which is triaged by code first and by models only as far as needed.
+
+```
+scribe clue F-117 --class overstated --quote "the exact words you doubt" \
+    -e ~/path/REPORT.md:40-44#refutes --settle-by "the check that would settle it" --doing "what you were doing"
+```
+
+- **Target:** a record id, one summary sentence (`CH-101#stands.3`), a document range (`PATH:A-B`) or a map unit
+  (`unit:PATH`).
+- **Class:** `numeric cite stale superseded contradiction overstated understated omission misattribution
+  structure gap other`.
+- **Evidence:** `-e PATH:A-B#role` (role `refutes supports newer context`). scribe quotes the lines itself.
+- **`--settle-by`** is the most useful field: say what would prove you wrong.
+- **A number:** add `--data FILE#key --propose set:FIELD=VALUE` and code settles it.
+- **Never propose new wording** for a sentence. Give the class and the evidence; a writer rewrites from the sources.
+- It takes seconds and changes nothing. In find's RECORDED block and in `scribe brief`, `⚠ case-N` means a case is
+  already open on that record. Read it (`scribe case show case-N`) before relying on the record, and add your
+  evidence to it with another clue rather than arguing in your answer.
 
 ## Before you answer
 

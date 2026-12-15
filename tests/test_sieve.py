@@ -378,20 +378,6 @@ class Worktrees(unittest.TestCase):
         finally:
             core.reload(os.path.join(self.t, "config.json"))
 
-    def test_graph_node(self):
-        from sieve.cartographer import store as TS
-        out = os.path.join(self.t, "g.json")
-        TS.build(self.c, out=out, quiet=True)
-        g = TS.load(out)
-        n = g.nodes[self.wt]
-        self.assertEqual((n["kind"], n["branch"], n["top"]), ("worktree", "feature", g.nodes[self.trunk]["top"]))
-        self.assertEqual([(e["target"], e["relation"]) for e in g.out[("unit", self.wt)]], [(self.trunk, "variantOf")])
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Gaps(unittest.TestCase):
     """`sieve gaps`: coverage from a transcript, and the summary check (carried / other numbers / none)."""
 

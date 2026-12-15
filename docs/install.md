@@ -32,7 +32,7 @@ Once `command -v sieve` prints a path, run `sieve doctor` to check the rest.
 
 ## Learning from Claude Code sessions (optional)
 
-`sieve routes learn` and `sieve carto learn` read Claude Code's transcripts, which Claude Code deletes after
+`sieve routes learn` (and scribe's `map learn`) read Claude Code's transcripts, which Claude Code deletes after
 `cleanupPeriodDays` (30 by default). Hooks in `~/.claude/settings.json` learn automatically: a Stop hook learns
 each turn as it finishes, and a SessionEnd hook covers `/clear`, `/resume` and exit. If the hook's shell can't
 find `sieve`, use the full path `command -v sieve` prints.

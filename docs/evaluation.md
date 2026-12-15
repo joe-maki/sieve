@@ -92,7 +92,7 @@ about sieve against no sieve.
 - **Reusing past searches** (showing documents that earlier, similar searches led to) caught 0 of 48 targets in an
   offline test. sieve records them (see [routes.md](routes.md)) but doesn't use them yet.
 
-## Related work in other projects (`sieve carto related`)
+## Related work in other projects (`sieve carto related`, now `scribe related`)
 
 Measured on 10 real questions (5 usage or lineage, 5 topic), each pool judged blind by two or three model judges
 with planted controls: `related` adds about 2.6 useful documents per question that find's top 30 never shows
