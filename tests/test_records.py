@@ -84,6 +84,17 @@ class Records(unittest.TestCase):
         self.assertNotIn("F-002", head)                       # no match, cites nothing returned
         self.assertIn("recorded: F-001 ✓ (⚠ case-1 overstated open) · FL-001 ⚑ cite-drifted", out)   # the tag on the cited result
 
+    def test_usage_row_names_the_records_shown(self):
+        a = argparse.Namespace(queries=["detector speed laptop", "paragraphs per second"], within="", since=None,
+                               all_terms=False, n=5, recent=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            info = cli.cmd_find(self.c, a)
+        h = info["hints"]
+        self.assertEqual(h["recorded_ids"][:2], ["CH-001", "F-001"])      # the page leads, then its record
+        self.assertNotIn("F-002", h["recorded_ids"])
+        self.assertEqual(h["recorded"], len(h["recorded_ids"]))         # a count of records, not of block lines
+        self.assertIn("FL-001", h["tagged_ids"])                          # shown in a hit tag, not in the block
+
     def test_open_cases_marked(self):
         out = self.find("detector speed laptop", "paragraphs per second")
         head = out.split("newest of the top 30")[0]

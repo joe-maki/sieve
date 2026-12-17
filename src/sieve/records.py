@@ -157,7 +157,8 @@ def load(ps=None):
         meta.append((p, g.get("metadata") or {}))
         cp = os.path.join(os.path.dirname(p), "cases.json")       # scribe's open cases (suspected errors), if any
         try:
-            cj = json.load(open(cp))
+            with open(cp) as fh:
+                cj = json.load(fh)
             for k in ("records", "paths"):
                 for key, v in (cj.get(k) or {}).items():
                     cases.setdefault(k, {}).setdefault(key, []).extend(v)
@@ -185,8 +186,9 @@ def _short(p):
     return p.replace(core.HOME, "~") if p else p
 
 
-def block(rs, wordings, result_paths, n=6):
-    """The RECORDED block's lines (empty when nothing applies)."""
+def block(rs, wordings, result_paths, n=6, shown=None):
+    """The RECORDED block's lines (empty when nothing applies). `shown`, a list, gains the ids the block names (pages
+    first), so the usage log can say which records an agent saw (scribe's exposure measure, KICKOFF-clues-W2 §3)."""
     if not rs:
         return []
     hits = rs.match(wordings)
@@ -232,13 +234,16 @@ def block(rs, wordings, result_paths, n=6):
     more = len(pick) - len(rest) - len([p for p in shown_pages if p in pick])
     if more > 0:
         out.append(f"   … {more} more: scribe brief / scribe related ID")
+    if shown is not None:
+        shown.extend(list(shown_pages) + list(rest))
     out.append("   a record wrong, stale or overstated against its source? file it, don't fix it: "
                "scribe clue ID --class C --quote \"…\" -e PATH:A-B#refutes  (⚠ = a case is already open)")
     return out
 
 
-def tag(rs, path, k=4):
-    """`recorded: F-117 ✓ · FL-104 open` for a result that records cite, else ''."""
+def tag(rs, path, k=4, shown=None):
+    """`recorded: F-117 ✓ · FL-104 open` for a result that records cite, else ''. `shown`, a list, gains the ids
+    the tag prints (not the `+N` it only counts)."""
     if not rs:
         return ""
     ids = list(dict.fromkeys(rid for rid, _ in rs.by_path.get(path, [])))
@@ -249,4 +254,6 @@ def tag(rs, path, k=4):
     bits = []
     for rid in ids[:k]:
         bits.append(f"{rid} {rs.state(rid)}")
+    if shown is not None:
+        shown.extend(ids[:k])
     return "recorded: " + " · ".join(bits) + (f" · +{len(ids) - k}" if len(ids) > k else "") + warn

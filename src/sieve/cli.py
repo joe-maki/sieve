@@ -102,7 +102,8 @@ def cmd_find(c, a):
         recs = RC.load()
     except Exception:                                 # a broken export must never break find
         recs = RC.Records({}, [])
-    rblock = RC.block(recs, a.queries, [r[0] for r in pool[:max(a.n, 15)]])
+    block_ids, tag_ids = [], []
+    rblock = RC.block(recs, a.queries, [r[0] for r in pool[:max(a.n, 15)]], shown=block_ids)
     if rblock:
         print("\n".join(rblock) + "\n")
     now = datetime.datetime.now().timestamp()
@@ -141,7 +142,7 @@ def cmd_find(c, a):
             else:
                 extra.append(f"folder last active {core.day(ta[1])}")
         extra += worktree_notes(path, mt, wt_newer, wt_copy)
-        rt = RC.tag(recs, path)
+        rt = RC.tag(recs, path, shown=tag_ids)
         if rt:
             extra.append(rt)
         print(f"   [{core.tag(lin)}{' · ' + ' · '.join(extra) if extra else ''}]")
@@ -164,7 +165,12 @@ def cmd_find(c, a):
         print("   'where are we on X'? → rerun with --recent (the most relevant, newest first)")
     print("   survey, multi-part question, or output you cut? before answering → sieve gaps " + " ".join(_quote(q) for q in a.queries) + " --transcript auto")
     # what was shown, in display order, with the section lines printed: the raw material for routes
-    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale), "recorded": max(0, len(rblock) - 1)},
+    # `recorded` is now the number of records the block names (it was the block's line count less the header, which
+    # also counted the footer and the "… more" line). The ids are what scribe's exposure measure reads: which records
+    # this find put in front of the agent, in the block and in hit tags
+    return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale), "recorded": len(block_ids),
+                                              "recorded_ids": block_ids,
+                                              "tagged_ids": list(dict.fromkeys(tag_ids))},
             "returned": returned}
 
 
