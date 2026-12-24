@@ -51,7 +51,7 @@ class TranscriptAuto(unittest.TestCase):
         self.cwd = os.path.join(self.home, "proj")
         os.makedirs(self.cwd)
         self.folder = Path(self.home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", self.cwd))
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")}
         env["HOME"] = self.home
         self.env = mock.patch.dict(os.environ, env, clear=True)
         self.env.start()
@@ -137,6 +137,32 @@ class TranscriptAuto(unittest.TestCase):
         self.assertIn("transcript not confirmed: none of", out)
         self.assertIn("pass --seen or --transcript PATH", out)
         self.assertIn("0 seen", out)
+
+    def test_antigravity_auto_transcript_and_seen(self):
+        brain = Path(self.home) / ".gemini" / "antigravity" / "brain"
+        ag = brain / "conv-9999-aaaa" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        ag.parent.mkdir(parents=True, exist_ok=True)
+        line_text = "batching lifted paragraph throughput from 41.5 to 87.25 per second"
+        rows = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>status?</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.md"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC",
+             "content": f"Created At: x\nCompleted At: y\nShowing lines 1-2 of 2\n# Throughput gate\n{line_text}\n"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "tool_calls": [{"name": "mcp_sieve-scribe_sieve_gaps",
+                             "args": {"wordings": ["throughput gate", "queue depth"]}}]},
+        ]
+        ag.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        with mock.patch.object(G, "_ag_brain_dirs", return_value=[brain]):
+            path, why = G.auto_transcript(ARGV, cwd=self.cwd, tries=1)
+        self.assertEqual(path, str(ag), why)
+        seen = G.seen_from_transcript(path)
+        self.assertIn(line_text, seen)
+        # Also verify passing transcript.jsonl resolves to sibling transcript_full.jsonl
+        compact = ag.with_name("transcript.jsonl")
+        compact.write_text("{}\n")
+        self.assertIn(line_text, G.seen_from_transcript(str(compact)))
 
 
 WORKER = """

@@ -103,12 +103,15 @@ class Routes(unittest.TestCase):
                               "routes_transcripts": [os.path.join(self.projects, "*", "*.jsonl"),
                                                      os.path.join(self.projects, "*", "*", "subagents", "*.jsonl")]})
         self.live = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)      # the session running these tests
+        self.live_ag = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
     def tearDown(self):
         core.CFG.data.clear()
         core.CFG.data.update(self.saved)
         if self.live is not None:
             os.environ["CLAUDE_CODE_SESSION_ID"] = self.live
+        if self.live_ag is not None:
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = self.live_ag
 
     def tr(self, session="s1", project="-work-proj"):
         return Transcript(os.path.join(self.projects, project, f"{session}.jsonl"), os.path.join(self.t, "work"))
@@ -517,6 +520,42 @@ class Routes(unittest.TestCase):
         finally:
             held.close()
         self.assertEqual(self.learn()["finds"], 1)
+
+    def test_antigravity_transcript_mcp_and_read_file(self):
+        ag = Path(self.d) / "antigravity" / "brain" / "conv-1234-abcd" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        ag.parent.mkdir(parents=True, exist_ok=True)
+        find_out = f"Created At: x\nCompleted At: y\n\n{routes.tilde(self.A)}  (2026-12-01, 3 section hits)\n   [note]\n"
+        rows = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso(1),
+             "content": f"<USER_REQUEST>\nhow fast is the widget?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nOther open documents:\n- {self.B}\n</ADDITIONAL_METADATA>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(2),
+             "tool_calls": [{"name": "mcp_sieve-scribe_sieve_find", "args": {"wordings": ["widget speed"]}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "created_at": iso(3), "content": find_out},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(4),
+             "tool_calls": [
+                 {"name": "read_file", "args": {"Path": self.A}},
+                 {"name": "read_file", "args": {"Path": self.B}},
+             ]},
+            {"step_index": 4, "source": "MODEL", "type": "GENERIC", "created_at": iso(5), "content": "alpha"},
+            {"step_index": 5, "source": "MODEL", "type": "GENERIC", "created_at": iso(6), "content": "beta"},
+            {"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(7),
+             "content": "beta-notes.md has the memory number."},
+        ]
+        ag.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        core.CFG.data["routes_transcripts"] = [str(Path(self.d) / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "transcript_full.jsonl")]
+        # Verify hook_learn accepts camelCase conversationId (Antigravity Stop hook payload)
+        routes.hook_learn(stdin=io.StringIO(json.dumps({"conversationId": "conv-1234-abcd"})), show=lambda *_: None)
+        [f] = self.finds()
+        self.assertEqual(f["session"], "conv-1234-abcd")
+        self.assertEqual(f["wordings"], ["widget speed"])
+        self.assertEqual(f["shown"], [routes.tilde(self.A)])
+        self.assertEqual(f["shown_src"], "transcript")
+        opens = {o["doc"]: o for o in f["opens"]}
+        # B was in ADDITIONAL_METADATA, NOT in USER_REQUEST, so it must NOT be filtered as user-pointed
+        self.assertIn(routes.tilde(self.B), opens)
+        self.assertTrue(opens[routes.tilde(self.A)]["in_shown"])
+        self.assertFalse(opens[routes.tilde(self.B)]["in_shown"])
+        self.assertTrue(opens[routes.tilde(self.B)]["cited"])
 
 
 if __name__ == "__main__":

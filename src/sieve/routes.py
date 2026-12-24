@@ -19,7 +19,20 @@ from pathlib import Path
 from . import core
 
 V = 1
-TRANSCRIPT_GLOBS = ["~/.claude/projects/*/*.jsonl", "~/.claude/projects/*/*/subagents/*.jsonl"]
+TRANSCRIPT_GLOBS = [
+    "~/.claude/projects/*/*.jsonl",
+    "~/.claude/projects/*/*/subagents/*.jsonl",
+    "~/.gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl",
+    "~/.gemini/antigravity-ide/brain/*/.system_generated/logs/transcript_full.jsonl",
+    "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl",
+]
+_AG_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AG_META = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
+    re.S,
+)
+_MCP_SIEVE_TOOLS = ("sieve_find", "sieve_wide", "sieve_show", "sieve_tree", "sieve_lineage", "sieve_stale", "sieve_gaps")
 # user records that hold text but are not the user asking something: hand-backs, notifications, injected context
 NOT_TURNS = ("<task-notification>", "<system-reminder>", "Another Claude session sent a message", "<agent-message",
              "[Request interrupted", "<local-command", "<command-", "Caveat:")
@@ -105,10 +118,19 @@ def transcript_files():
     return sorted({os.path.realpath(p) for g in globs for p in glob.glob(os.path.expanduser(g))})
 
 
+def is_antigravity_path(path):
+    """True for Antigravity transcripts: .../<product>/brain/<session>/.system_generated/logs/transcript[_full].jsonl."""
+    parts = Path(path).parts
+    return len(parts) >= 5 and parts[-2] == "logs" and parts[-3] == ".system_generated" and parts[-5] == "brain"
+
+
 def where(path):
-    """(project folder name, session id, subagent?) from Claude Code's layout:
-    <projects>/<project>/<session>.jsonl and <projects>/<project>/<session>/subagents/<agent>.jsonl."""
+    """(project folder name, session id, subagent?) from Claude Code's or Antigravity's layout."""
     p = Path(path)
+    if is_antigravity_path(p):
+        parts = p.parts
+        product = parts[-6] if len(parts) >= 6 else "antigravity"
+        return product, parts[-4], False
     if p.parent.name == "subagents":
         return p.parent.parent.parent.name, p.parent.parent.name, True
     return p.parent.name, p.stem, False
@@ -253,14 +275,58 @@ def _named(doc, text):
     return "/".join(parts[-2:]).lower() in text or (base not in GENERIC and base in text)
 
 
+def ag_user_text(content):
+    """User message text from an Antigravity USER_INPUT step, without open-editor metadata."""
+    if not isinstance(content, str):
+        return ""
+    m = _AG_USER_REQ.search(content)
+    if m:
+        return m.group(1).strip()
+    return _AG_META.sub("", content).strip()
+
+
+def mcp_sieve_tool(name):
+    """Canonical sieve MCP tool name (e.g. 'sieve_find') if `name` is one, else None."""
+    if not isinstance(name, str):
+        return None
+    for suffix in _MCP_SIEVE_TOOLS:
+        if name == suffix or name.endswith("_" + suffix) or name.endswith(":" + suffix):
+            return suffix
+    return None
+
+
+def _ag_tool_steps(name, args, cwd, exts):
+    if not isinstance(args, dict):
+        return []
+    if name in ("read_file", "view_file"):
+        p = args.get("Path") or args.get("AbsolutePath") or args.get("path") or ""
+        return [("open", _resolve(str(p), cwd))] if p else []
+    if name == "run_command":
+        return bash_steps(str(args.get("CommandLine") or args.get("command") or ""), cwd, exts)
+    mcp = mcp_sieve_tool(name)
+    if mcp == "sieve_find":
+        w = args.get("wordings") or args.get("queries") or []
+        return [("find", [str(x) for x in w])] if isinstance(w, list) and w else []
+    if mcp == "sieve_wide":
+        run = args.get("next") or args.get("run") or ""
+        return [("wide", str(run))] if run else []
+    if mcp in ("sieve_show", "sieve_tree", "sieve_lineage", "sieve_stale"):
+        p = args.get("file") or args.get("path") or ""
+        return [("open", _resolve(str(p), cwd))] if p else []
+    return []
+
+
 def read_transcript(path, docs, taint=None):
-    """Find calls and opens in one transcript. `docs` maps indexed path -> (sha, mtime).
+    """Find calls and opens in one transcript (Claude Code or Antigravity). `docs` maps indexed path -> (sha, mtime).
     Returns (finds, tainted): each find a dict with its opens; tainted when `taint` matches a user message or a
     tool call's input (the caller then drops the whole session)."""
     project, session, sub = where(path)
+    ag_path = is_antigravity_path(path)
+    tr_label = f"{project}/{session}/{Path(path).name}" if ag_path else "/".join(Path(path).parts[-4 if sub else -2:])
     exts = tuple(e.lower() for e in core.CFG.data["doc_exts"])
     finds, turn, tainted, turns = [], None, False, 0
-    pending = {}                           # tool_use id -> finds started by that call (waiting for the result)
+    pending = {}                           # Claude tool_use id -> finds/wides waiting for tool_result
+    pending_ag = []                        # Antigravity FIFO: one list per tool_call waiting for GENERIC result
 
     def close():
         if not turn:
@@ -271,6 +337,45 @@ def read_transcript(path, docs, taint=None):
                 o["cited"] = _named(o["doc"], said)
         finds.extend(turn["finds"])
 
+    def start_turn(ts, text):
+        nonlocal turn, turns, tainted
+        if taint and taint.search(text):
+            tainted = True
+        close()
+        turns += 1
+        turn = {"ts": ts, "user": text.lower(), "answer": "", "finds": [], "cur": None, "n": turns}
+
+    def apply_steps(steps, ts, slot):
+        for kind, val in steps:
+            if kind == "find":
+                f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": val, "subagent": sub,
+                     "transcript": tr_label, "opens": [], "wide": [], "_seen": set(), "_turn": turn["n"]}
+                turn["finds"].append(f)
+                turn["cur"] = f
+                slot.append(f)
+                continue
+            f = turn["cur"]
+            if kind == "wide":                 # widens what the turn's find showed
+                if not f:                      # no find this turn: the run anchors its own record
+                    f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": run_wordings(val),
+                         "subagent": sub, "transcript": tr_label,
+                         "opens": [], "wide": [], "_seen": set(), "_turn": turn["n"], "anchor": "wide"}
+                    turn["finds"].append(f)
+                    turn["cur"] = f
+                w = {"run": val, "ts": ts}
+                f["wide"].append(w)
+                slot.append(w)
+                continue
+            if not f or val not in docs or val in f["_seen"]:
+                continue
+            f["_seen"].add(val)
+            if os.path.basename(val).lower() in turn["user"]:      # the user pointed at it: not a route
+                continue
+            sha, mtime = docs[val]
+            when = utc(ts)
+            stamp = sha if when and mtime <= when.timestamp() else None   # changed since it was read
+            f["opens"].append({"doc": tilde(val), "sha": stamp, "open_ts": ts, "after_wide": len(f["wide"])})
+
     with open(path, encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             try:
@@ -278,6 +383,41 @@ def read_transcript(path, docs, taint=None):
             except ValueError:
                 continue
             t = d.get("type")
+            if t == "USER_INPUT":
+                if d.get("source") and d.get("source") != "USER_EXPLICIT":
+                    continue
+                pending_ag.clear()
+                text = ag_user_text(d.get("content") or "")
+                if not text or text.lstrip().startswith(NOT_TURNS):
+                    continue
+                start_turn(d.get("created_at") or "", text)
+                continue
+            if t == "PLANNER_RESPONSE":
+                if turn is None:
+                    continue
+                pending_ag.clear()
+                if isinstance(d.get("content"), str) and d["content"]:
+                    turn["answer"] += "\n" + d["content"]
+                ts, cwd = d.get("created_at") or "", d.get("cwd") or ""
+                for tc in d.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        pending_ag.append([])
+                        continue
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else (
+                        tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {})
+                    if taint and taint.search(json.dumps(args)):
+                        tainted = True
+                    slot = []
+                    apply_steps(_ag_tool_steps(tc.get("name") or "", args, cwd, exts), ts, slot)
+                    pending_ag.append(slot)
+                continue
+            if t == "GENERIC":
+                if d.get("source") in (None, "MODEL") and pending_ag:
+                    slot = pending_ag.pop(0)
+                    out_text = d.get("content") if isinstance(d.get("content"), str) else ""
+                    for f in slot:
+                        f["_result"] = out_text
+                continue
             if t not in ("user", "assistant"):
                 continue
             content = (d.get("message") or {}).get("content")
@@ -292,12 +432,7 @@ def read_transcript(path, docs, taint=None):
                 text = "\n".join(x for x in _text_blocks(content) if x.strip() and not x.lstrip().startswith(NOT_TURNS))
                 if not text.strip():
                     continue
-                if taint and taint.search(text):
-                    tainted = True
-                close()
-                turns += 1
-                turn = {"ts": d.get("timestamp") or "", "user": text.lower(), "answer": "", "finds": [], "cur": None,
-                        "n": turns}
+                start_turn(d.get("timestamp") or "", text)
                 continue
             if turn is None or not isinstance(content, list):
                 continue
@@ -320,36 +455,7 @@ def read_transcript(path, docs, taint=None):
                     steps = bash_steps(inp.get("command") or "", cwd, exts)
                 else:
                     continue
-                for kind, val in steps:
-                    if kind == "find":
-                        f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": val, "subagent": sub,
-                             "transcript": "/".join(Path(path).parts[-4 if sub else -2:]), "opens": [], "wide": [],
-                             "_seen": set(), "_turn": turn["n"]}
-                        turn["finds"].append(f)
-                        turn["cur"] = f
-                        pending.setdefault(b.get("id"), []).append(f)
-                        continue
-                    f = turn["cur"]
-                    if kind == "wide":                 # widens what the turn's find showed
-                        if not f:                      # no find this turn: the run anchors its own record
-                            f = {"session": session, "turn_ts": turn["ts"], "call_ts": ts, "wordings": run_wordings(val),
-                                 "subagent": sub, "transcript": "/".join(Path(path).parts[-4 if sub else -2:]),
-                                 "opens": [], "wide": [], "_seen": set(), "_turn": turn["n"], "anchor": "wide"}
-                            turn["finds"].append(f)
-                            turn["cur"] = f
-                        w = {"run": val, "ts": ts}
-                        f["wide"].append(w)
-                        pending.setdefault(b.get("id"), []).append(w)
-                        continue
-                    if not f or val not in docs or val in f["_seen"]:
-                        continue
-                    f["_seen"].add(val)
-                    if os.path.basename(val).lower() in turn["user"]:      # the user pointed at it: not a route
-                        continue
-                    sha, mtime = docs[val]
-                    when = utc(ts)
-                    stamp = sha if when and mtime <= when.timestamp() else None   # changed since it was read
-                    f["opens"].append({"doc": tilde(val), "sha": stamp, "open_ts": ts, "after_wide": len(f["wide"])})
+                apply_steps(steps, ts, pending.setdefault(b.get("id"), []))
     close()
     return finds, tainted
 
@@ -538,7 +644,7 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
     cursor = cur["files"]
     legacy = any(e.get("ev") == "cursor" for e in events)
     files = transcript_files()
-    live = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    live = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     projects, sessions, taint = _exclusions()
     stat = {}
     for p in files:
@@ -631,14 +737,15 @@ def _learn(full, show, conn, ended, settle_s, done, sp):
 
 
 def hook_learn(stdin=None, show=print):
-    """`sieve routes learn --hook`, run by a Claude Code Stop or SessionEnd hook. The hook's JSON (stdin) names the
-    session whose turn or session just ended: its last turn is complete, so it is learned now rather than after the
-    settle window.
-    Never raises: a failing hook must not disturb Claude Code."""
+    """`sieve routes learn --hook`, run by a Claude Code or Antigravity Stop / SessionEnd hook. The hook's JSON
+    (stdin) names the session whose turn or session just ended: its last turn is complete, so it is learned now rather
+    than after the settle window.
+    Never raises: a failing hook must not disturb the host agent."""
     try:
         src = stdin or sys.stdin
         raw = "" if src.isatty() else src.read()
-        sid = (json.loads(raw) if raw.strip() else {}).get("session_id")
+        payload = json.loads(raw) if raw.strip() else {}
+        sid = payload.get("session_id") or payload.get("conversationId")
         learn(show=show, conn=core.connect()[0], ended=[sid] if sid else [])
     except (Exception, SystemExit) as e:
         show(f"routes: hook learn failed ({e}); the next learn catches up")

@@ -103,8 +103,8 @@ And what it doesn't do:
 - Code, files over 2 MB, dataset folders, Office and PDF files aren't searched; grep them.
 - Lineage relies on documents naming their files. Status flags (⚑) come from words like "superseded" near a link
   and are often about something else on the line.
-- Wide casts need an agent that can launch subagents; routes, run capture and `sieve miss` read Claude Code's
-  transcripts, and other agents aren't supported.
+- Wide casts need an agent that can launch subagents; routes, run capture and `sieve miss` read Claude Code and
+  Antigravity transcripts (`~/.claude/projects/` and `~/.gemini/antigravity*/brain/`).
 
 ## Documentation
 

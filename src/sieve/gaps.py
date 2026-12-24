@@ -35,16 +35,32 @@ def _norm(s):
     return " ".join(s.split())
 
 
+_AG_HEADER = re.compile(r"^(?:Created At:|Completed At:|Showing lines \d+-\d+ of \d+|Command exited with code |Command output:)")
+
+
 def seen_from_transcript(path):
-    """Every line of tool output in a Claude Code transcript (.jsonl), normalised, as one set. Tool-call
-    inputs are not counted: asking for a file is not reading it."""
+    """Every line of tool output in a Claude Code or Antigravity transcript (.jsonl), normalised, as one set.
+    Tool-call inputs are not counted: asking for a file is not reading it."""
+    p = Path(path)
+    if p.name == "transcript.jsonl":
+        full = p.with_name("transcript_full.jsonl")
+        if full.is_file():
+            p = full
     out = set()
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    with open(p, encoding="utf-8", errors="replace") as fh:
         rows = fh.readlines()
     for raw in rows:
         try:
             d = json.loads(raw)
         except ValueError:
+            continue
+        if d.get("type") == "GENERIC" and d.get("source") in (None, "MODEL") and isinstance(d.get("content"), str):
+            for line in d["content"].splitlines():
+                if _AG_HEADER.match(line):
+                    continue
+                n = _norm(_PREFIX.sub("", line, count=1))
+                if len(n) >= MIN_LINE:
+                    out.add(n)
             continue
         msg = d.get("message") or {}
         content = msg.get("content") if isinstance(msg, dict) else None
@@ -69,6 +85,11 @@ FOLDER_HOURS = 24          # without a session id, transcripts touched this rece
 
 def _projects_dir():
     return Path.home() / ".claude" / "projects"
+
+
+def _ag_brain_dirs():
+    base = Path.home() / ".gemini"
+    return [base / prod / "brain" for prod in ("antigravity", "antigravity-ide", "antigravity-cli")]
 
 
 def _session_files(main):
@@ -113,6 +134,69 @@ def _running_commands(path):
     return [cmd for i, cmd in calls.items() if i not in done]
 
 
+def _ag_running_calls(path):
+    """Tool calls of the trailing Antigravity PLANNER_RESPONSE that still have pending GENERIC results."""
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - TAIL_BYTES))
+            data = fh.read()
+    except OSError:
+        return []
+    if b"gaps" not in data:
+        return []
+    last_calls, n_generic = None, 0
+    for raw in data.decode("utf-8", "replace").splitlines():
+        if '"PLANNER_RESPONSE"' not in raw and '"GENERIC"' not in raw and '"USER_INPUT"' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        t = d.get("type")
+        if t == "PLANNER_RESPONSE":
+            tcs = d.get("tool_calls") or []
+            last_calls = [(tc.get("name") or "", tc.get("args") if isinstance(tc.get("args"), dict) else (
+                tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}))
+                          for tc in tcs if isinstance(tc, dict)]
+            n_generic = 0
+        elif t == "GENERIC" and d.get("source") in (None, "MODEL"):
+            n_generic += 1
+        elif t == "USER_INPUT":
+            last_calls, n_generic = None, 0
+    if not last_calls or len(last_calls) <= n_generic:
+        return []
+    return last_calls
+
+
+_GAPS_VALUE_FLAGS = {"--transcript", "--seen", "-n", "--in", "--since", "--pool", "--json"}
+
+
+def _gaps_queries_from_argv(argv):
+    out, skip = [], False
+    for tok in argv[1:]:
+        if skip:
+            skip = False
+            continue
+        if tok in _GAPS_VALUE_FLAGS:
+            skip = True
+            continue
+        if tok.startswith("-"):
+            continue
+        out.append(tok)
+    return out
+
+
+def _ag_call_matches(name, args, argv):
+    if name == "run_command":
+        cmd = args.get("CommandLine") or args.get("command") or ""
+        return isinstance(cmd, str) and runs_this(cmd, argv)
+    if name == "sieve_gaps" or name.endswith("_sieve_gaps") or name.endswith(":sieve_gaps"):
+        w = args.get("wordings") or args.get("queries") or []
+        return isinstance(w, list) and [str(x) for x in w] == _gaps_queries_from_argv(argv)
+    return False
+
+
 def _tokens(text):
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
@@ -148,32 +232,61 @@ def _ends(toks, j):
     return set(t) <= _OPS or (t.isdigit() and j + 1 < len(toks) and toks[j + 1][:1] in "<>")
 
 
+def _ag_candidates(cutoff):
+    ag_sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    out = []
+    for brain in _ag_brain_dirs():
+        if not brain.is_dir():
+            continue
+        if ag_sid and re.fullmatch(r"[\w-]{8,80}", ag_sid):
+            p = brain / ag_sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+            if p.is_file():
+                out.append(p)
+        else:
+            for p in brain.glob("*/.system_generated/logs/transcript_full.jsonl"):
+                try:
+                    if p.stat().st_mtime >= cutoff:
+                        out.append(p)
+                except OSError:
+                    continue
+    return out
+
+
 def auto_transcript(argv, cwd=None, tries=3):
     """The transcript of the agent running this command, or (None, reason). Candidates are the session's own
     transcript and its subagents' (by CLAUDE_CODE_SESSION_ID, which a subagent inherits from its parent), else
-    every transcript for this working folder touched in the last day. The one chosen must record this very
-    `sieve gaps` call (same arguments) as running; with none, or more than one, nothing is confirmed."""
+    every transcript for this working folder touched in the last day, plus recent Antigravity transcripts. The one
+    chosen must record this very `sieve gaps` call (same arguments) as running; with none, or more than one,
+    nothing is confirmed."""
     if "gaps" not in argv:
         return None, "no `gaps` command in the arguments"
     argv = argv[argv.index("gaps"):]
     projects = _projects_dir()
+    cutoff = time.time() - FOLDER_HOURS * 3600
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
     mains = glob.glob(str(projects / "*" / f"{sid}.jsonl")) if sid and re.fullmatch(r"[\w-]{8,80}", sid) else []
+    cc_cands = []
+    where = ""
     if mains:
-        cands = [p for m in mains for p in _session_files(m)]
-        where = f"session {sid} and its {len(cands) - len(mains)} subagent transcripts"
+        cc_cands = [p for m in mains for p in _session_files(m)]
+        where = f"session {sid} and its {len(cc_cands) - len(mains)} subagent transcripts"
     else:
         cwd = os.path.realpath(cwd or os.getcwd())
         folder = projects / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-        if not folder.is_dir():
-            return None, f"no Claude Code transcripts for {cwd}"
-        cutoff = time.time() - FOLDER_HOURS * 3600
-        cands = []
-        for m in folder.glob("*.jsonl"):
-            cands += [p for p in _session_files(m) if p.exists() and p.stat().st_mtime >= cutoff]
-        where = f"{len(cands)} transcripts for {cwd} touched in the last {FOLDER_HOURS} h"
+        if folder.is_dir():
+            for m in folder.glob("*.jsonl"):
+                cc_cands += [p for p in _session_files(m) if p.exists() and p.stat().st_mtime >= cutoff]
+            where = f"{len(cc_cands)} transcripts for {cwd} touched in the last {FOLDER_HOURS} h"
+    ag_cands = _ag_candidates(cutoff)
+    if not cc_cands and not ag_cands:
+        return None, f"no Claude Code transcripts for {cwd or os.path.realpath(os.getcwd())}"
+    if not where:
+        where = f"{len(ag_cands)} Antigravity transcripts touched in the last {FOLDER_HOURS} h"
+    elif ag_cands:
+        where = f"{where} and {len(ag_cands)} Antigravity transcripts"
     for k in range(tries):
-        hits = [str(p) for p in cands if any(runs_this(cmd, argv) for cmd in _running_commands(p))]
+        hits = [str(p) for p in cc_cands if any(runs_this(cmd, argv) for cmd in _running_commands(p))]
+        hits += [str(p) for p in ag_cands if any(_ag_call_matches(n, a, argv) for n, a in _ag_running_calls(p))]
         if len(hits) == 1:
             return hits[0], ""
         if len(hits) > 1:

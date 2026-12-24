@@ -4,7 +4,8 @@
 
 Capture and measurement only: nothing here changes what `find` shows.
 
-`sieve routes learn` reads Claude Code's transcripts (`~/.claude/projects/`, subagents included) and appends to
+`sieve routes learn` reads Claude Code's transcripts (`~/.claude/projects/`, subagents included) and Antigravity's
+transcripts (`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript_full.jsonl`), and appends to
 `routes.jsonl`:
 
 - one `find` event per `sieve find` call: session, time, wordings, the documents it showed, and the documents any

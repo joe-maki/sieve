@@ -29,7 +29,8 @@ def record(cmd, args, seconds, results=None, extra=None):
         flags = sorted(k for k in ("since", "within", "recent", "all_terms", "transcript", "seen", "data")
                        if getattr(args, k, None))
         row = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "cmd": cmd,
-               "session": os.environ.get("CLAUDE_CODE_SESSION_ID"), "cwd": os.getcwd(),
+               "session": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+               "cwd": os.getcwd(),
                "n_wordings": len(qs) or None, "flags": flags, "seconds": round(seconds, 2), "results": results,
                "file": getattr(args, "file", None)}
         keep_text = core.CFG.data.get("usage_log_queries", True)
