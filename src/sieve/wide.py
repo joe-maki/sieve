@@ -18,7 +18,7 @@ documents: find's fused top 30 held 19 of them; map + shelf + bridges brought th
 question in all. Giving each shelf line an extract of the document's best section (not only its title) lifted
 the shelf step from 24–25 to 28–29 of the 40 in two repetitions, at the same number of documents (~+35 % tokens).
 """
-import datetime, json, os, re, secrets, collections, time
+import datetime, hashlib, json, os, re, secrets, collections, time
 from pathlib import Path
 
 from . import core
@@ -119,7 +119,8 @@ The file lists, per project folder ("thread"), its documents: id | path inside t
 Pick up to 20 documents most likely to hold the answer. Cover every distinct facet of the question (different levels, kinds, angles), not just the obvious reading. Prefer reports, results, registers and ledgers over plans when both exist, and newer over older for the same thing.
 
 Write JSON to {run}/{STEPS[1]} and return it as your final message:
-{{"docs": ["d12", "d40", ...], "facets_covered": ["..."]}}
+{{"docs": [{{"id": "d12", "quote": "..."}}, {{"id": "d40"}}, ...], "facets_covered": ["..."]}}
+"quote" is 4–15 consecutive words copied exactly from that document's › line, showing why you picked it. Leave out the «» marks and don't cross a "…". Omit "quote" when the document has no › line.
 """
 
 
@@ -132,7 +133,8 @@ The file holds the best-matching passage of each document found so far for the q
 Task: name the BRIDGE concepts: things these passages mention or imply that likely have their own documents NOT already in this set, and that bear on the question. Look for: named studies, codes and ids, other levels or kinds of the same thing (e.g. sentence vs scene vs story level), follow-up or newer results, registers/ledgers/sheets that a passage refers to, and other folders' work a passage cites. Skip concepts the set already covers well.
 
 Write 5–8 search wordings (2–6 words each), one per bridge concept, in the vocabulary the passages use. Write JSON to {run}/{STEPS[2]} and return it as your final message:
-{{"bridges": ["short why for each"], "wordings": ["..."]}}
+{{"bridges": [{{"why": "short why", "doc": "~/path:line", "quote": "..."}}, ...], "wordings": ["..."]}}
+"doc" is the header (path:line) of the passage that mentions the concept, and "quote" is 4–15 consecutive words copied exactly from that passage.
 """
 
 
@@ -243,7 +245,155 @@ def _extract(sec, title):
 
 def _shelf_picks(run, picks):
     idx = json.loads((run / "shelf.idx.json").read_text())
-    return [idx[d] for d in dict.fromkeys(picks.get("docs", [])) if d in idx]
+    ids = []
+    for entry in picks.get("docs", []):
+        if isinstance(entry, dict):
+            d_id = entry.get("id")
+        else:
+            d_id = entry
+        if d_id and d_id in idx:
+            ids.append(idx[d_id])
+    return list(dict.fromkeys(ids))
+
+
+def _quote_norm(text):
+    """Whitespace collapsed, and marks that aren't words removed: the «» a shelf extract adds, and markdown's
+    backticks and asterisks, which subagents drop when they copy (7 of 21 real quotes in the first live run)."""
+    return " ".join(re.sub(r"[«»`*]", "", str(text or "")).split())
+
+
+def _shown_blocks(run, name, header):
+    """{key: text} of a generated listing, split at the lines `header` matches (its group 1 is the key)."""
+    out, key = {}, None
+    try:
+        lines = (run / name).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        m = re.match(header, ln)
+        if m:
+            key = m.group(1)
+            out.setdefault(key, "")
+        elif key is not None:
+            out[key] += ln + "\n"
+    return out
+
+
+def _check_quote(path, quote, line, shown):
+    """A quote stands if the document has it, or the text the subagent was shown for that document does (the
+    index strips HTML, so an exact copy of what was shown may not be in the raw file)."""
+    q = _quote_norm(quote).strip("… ").strip()
+    if q and q in _quote_norm(shown):
+        return True, ""
+    return verify_quote(path, q, line=line)
+
+
+def verify_quote(path, quote, line=None, window=3):
+    """Verify a quote appears verbatim (up to whitespace normalization) in `path`.
+
+    When `line` (1-based) is provided, checks lines `[max(1, line - window) .. line + window]`.
+    Returns `(ok, reason)`.
+    """
+    q_norm = _quote_norm(quote)
+    if not q_norm:
+        return False, "empty quote"
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, "unreadable"
+    if line is not None:
+        try:
+            ln = int(line)
+        except (TypeError, ValueError):
+            return False, f"invalid line {line!r}"
+        lines = text.splitlines()
+        lo = max(0, ln - 1 - window)
+        hi = min(len(lines), ln + window)
+        hay = _quote_norm(" ".join(lines[lo:hi]))
+    else:
+        hay = _quote_norm(text)
+    if q_norm in hay:
+        return True, ""
+    return False, "quote not found at location"
+
+
+def _verify_shelf_picks(run, picks):
+    """Verify any quotes attached to shelf picks; return `(verified, failures)`."""
+    idx = json.loads((run / "shelf.idx.json").read_text())
+    verified, failures = [], []
+    quote_map = picks.get("quotes") if isinstance(picks.get("quotes"), dict) else {}
+    shown = _shown_blocks(run, "shelf.txt", r"(d\d+) \| ")
+
+    for entry in picks.get("docs", []):
+        if isinstance(entry, dict):
+            d_id = entry.get("id")
+            q = entry.get("quote")
+            ln = entry.get("line")
+        else:
+            d_id = entry
+            q = quote_map.get(d_id)
+            ln = None
+        if not d_id or d_id not in idx or not q:
+            continue
+        p = idx[d_id]
+        ok, why = _check_quote(p, q, ln, shown.get(d_id, ""))
+        if ok:
+            verified.append({"step": "shelf", "id": d_id, "path": tilde(p), "line": ln, "quote": str(q)})
+        else:
+            failures.append({"step": "shelf", "id": d_id, "path": tilde(p), "line": ln,
+                             "quote": str(q)[:160], "reason": why})
+    return verified, failures
+
+
+def _verify_bridge_picks(run, picks):
+    """Verify any quotes attached to bridge picks; return `(verified, failures)`."""
+    verified, failures = [], []
+    passages_path = run / "passages.txt"
+    blocks = _shown_blocks(run, "passages.txt", r"--- (\S.*?)(?::\d+)?  \[")
+
+    for entry in picks.get("bridges", []):
+        if not isinstance(entry, dict):
+            continue
+        q = entry.get("quote")
+        if not q:
+            continue
+        doc, ln = entry.get("doc"), entry.get("line")
+        m = re.match(r"^(.*?):(\d+)$", str(doc or "").strip())
+        if m:                                  # the passage header form, path:line (its section can be long)
+            doc, ln = m.group(1), None
+        target = untilde(str(doc)) if doc else str(passages_path)
+        shown = tilde(target) if doc else "passages.txt"
+        ok, why = _check_quote(target, q, ln if doc else None, blocks.get(shown, ""))
+        if ok:
+            verified.append({"step": "bridges", "path": shown, "line": ln, "quote": str(q)})
+        else:
+            failures.append({"step": "bridges", "path": shown, "line": ln,
+                             "quote": str(q)[:160], "reason": why})
+
+    quote_map = picks.get("quotes") if isinstance(picks.get("quotes"), dict) else {}
+    for ref, q in quote_map.items():
+        if not q:
+            continue
+        m = re.match(r"^(.*?)(?::(\d+))?$", str(ref))
+        raw_doc = m.group(1) if m else str(ref)
+        ln = int(m.group(2)) if m and m.group(2) else None
+        target = untilde(raw_doc)
+        ok, why = verify_quote(target, q, line=ln)
+        if ok:
+            verified.append({"step": "bridges", "path": tilde(target), "line": ln, "quote": str(q)})
+        else:
+            failures.append({"step": "bridges", "path": tilde(target), "line": ln,
+                             "quote": str(q)[:160], "reason": why})
+    return verified, failures
+
+
+def _brief_shas(run):
+    out = {}
+    for name in ("brief-1-map.md", "brief-2-shelf.md", "brief-3-bridges.md"):
+        p = run / name
+        if p.is_file():
+            out[name] = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    return out
 
 
 def _best_section(c, p, wordings):
@@ -296,6 +446,12 @@ def result(c, run, meta, map_picks, shelf_picks, bridge_picks):
         mt = os.path.getmtime(p) if os.path.exists(p) else 0
         return f"  {tilde(p)}  ({_date(mt)})  {_title(c, p, 70)}{extra}"
 
+    sv, sf = _verify_shelf_picks(run, shelf_picks)
+    bv, bf = _verify_bridge_picks(run, bridge_picks)
+    verified_quotes = sv + bv
+    quote_failures = sf + bf
+    why = {q["path"]: _quote_norm(q["quote"]) for q in sv}
+
     print(f"Wide cast: {len(new_shelf) + len(fwd)} documents beyond find's top {len(base)} "
           f"({len(new_shelf)} picked from the shelf, {len(fwd)} from bridge wordings)")
     if map_picks.get("facets"):
@@ -303,6 +459,8 @@ def result(c, run, meta, map_picks, shelf_picks, bridge_picks):
     print("\nPicked from the shelf (inside the threads the map step chose):")
     for p in new_shelf:
         print(line(p))
+        if tilde(p) in why:
+            print(f'      picked for: "{why[tilde(p)]}"')
     if not new_shelf:
         print("  (none beyond find's top results)")
     print("\nFound through bridge wordings:")
@@ -312,6 +470,11 @@ def result(c, run, meta, map_picks, shelf_picks, bridge_picks):
         print("  (none)")
     if in_base:
         print(f"\nAlso picked, already in find's top {len(base)}: " + ", ".join(tilde(p) for p in in_base))
+    if quote_failures:
+        print(f"\n⚑ dropped {len(quote_failures)} unverified quote(s) from wide picks:")
+        for fail in quote_failures:
+            loc = f"{fail['path']}:{fail['line']}" if fail.get("line") else fail["path"]
+            print(f"  [{fail['step']}] {loc} ({fail['reason']}): {fail['quote']!r}")
     W = meta["wordings"] + map_picks.get("wordings", []) + bridges
     print("\nNext: open the ones that bear on the question, as you would find results (check dates; prefer the newest "
           "source). Before answering, include these wordings in the coverage check:\n"
@@ -320,10 +483,13 @@ def result(c, run, meta, map_picks, shelf_picks, bridge_picks):
     rec = {"question": (run / "question.txt").read_text().strip(), "wordings": meta["wordings"],
            "map": map_picks, "shelf": [tilde(p) for p in shelf_docs], "bridges": bridge_picks,
            "forward": [[tilde(p), via[p]] for p in fwd], "base": [tilde(p) for p in base],
+           "verified_quotes": verified_quotes, "quote_failures": quote_failures,
+           "brief_shas": _brief_shas(run),
            "finished": datetime.datetime.now().isoformat(timespec="seconds")}
     (run / "result.json").write_text(json.dumps(rec, indent=1))
     return {"results": len(new_shelf) + len(fwd), "step": "result",
-            "returned": [[tilde(p), []] for p in new_shelf + fwd]}
+            "returned": [[tilde(p), []] for p in new_shelf + fwd],
+            "quote_failures": len(quote_failures)}
 
 
 def advance(c, run):

@@ -323,6 +323,25 @@ def show_section(secs, where):
               f"Use `sieve show FILE '#N'` for another.]", file=sys.stderr)
 
 
+def _parse_iso_ts(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt_obj = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt_obj.tzinfo is not None:
+        return dt_obj.timestamp()
+    return dt_obj.timestamp()
+
+
+def _age_days(ts):
+    return max(0.0, (time.time() - ts) / 86400.0)
+
+
 def cmd_doctor():
     cfg, ok = core.CFG, True
     print(f"python {sys.version.split()[0]} · sqlite {sqlite3.sqlite_version}")
@@ -337,6 +356,118 @@ def cmd_doctor():
     for r in cfg.roots:
         print(f"  root {r} {'' if os.path.isdir(r) else '(MISSING)'}")
     print(f"index: {cfg.index} {'(exists, %.0f MB)' % (cfg.index.stat().st_size / 1e6) if cfg.index.exists() else '(not built yet)'}")
+
+    # State checks: SQLite integrity/FTS parity and link-resolution rate.
+    if cfg.index.exists():
+        try:
+            conn = sqlite3.connect(f"file:{cfg.index}?mode=ro", uri=True)
+            try:
+                qc = conn.execute("PRAGMA quick_check").fetchone()
+                qc_val = qc[0] if qc else "unknown"
+                n_docs = conn.execute("select count(*) from docs").fetchone()[0]
+                n_secs = conn.execute("select count(*) from secs").fetchone()[0]
+                n_fts = conn.execute("select count(*) from fts").fetchone()[0]
+                orphans = conn.execute("select count(*) from secs where doc not in (select id from docs)").fetchone()[0]
+                if qc_val != "ok" or n_fts != n_secs or orphans > 0:
+                    ok = False
+                    print(f"  ⚑ sqlite: quick_check={qc_val}, docs={n_docs}, secs={n_secs}, fts={n_fts}, orphans={orphans}")
+                else:
+                    print(f"  sqlite: ok ({n_docs} docs, {n_secs} sections)")
+
+                # Link-resolution rate (anchored unresolved only, matching print_missing).
+                tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+                if "links" in tables and "unresolved" in tables:
+                    resolved = conn.execute("select count(*) from links").fetchone()[0]
+                    missing = conn.execute("select count(*) from unresolved where how='anchored'").fetchone()[0]
+                    total = resolved + missing
+                    if total > 0:
+                        rate = 100.0 * resolved / total
+                        flag = "⚑ " if rate < 50.0 else ""
+                        print(f"  {flag}links: {resolved}/{total} ({rate:.1f}% resolved, {missing} unresolved)")
+                        if len(cfg.roots) > 1:
+                            for root in cfg.roots:
+                                pref = root.rstrip("/") + "/"
+                                r_ok = conn.execute(
+                                    "select count(*) from links l join docs d on d.id=l.doc where d.path like ?",
+                                    (pref + "%",),
+                                ).fetchone()[0]
+                                r_miss = conn.execute(
+                                    "select count(*) from unresolved u join docs d on d.id=u.doc "
+                                    "where u.how='anchored' and d.path like ?",
+                                    (pref + "%",),
+                                ).fetchone()[0]
+                                r_tot = r_ok + r_miss
+                                if r_tot > 0:
+                                    print(f"    {os.path.basename(root.rstrip('/'))}: {r_ok}/{r_tot} ({100.0 * r_ok / r_tot:.1f}%)")
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError) as e:
+            ok = False
+            print(f"  ⚑ sqlite: unreadable ({e})")
+
+    # Last Stop-hook / routes capture.
+    try:
+        from . import routes as RT
+        cur = RT.read_cursor()
+        ts_val = _parse_iso_ts(cur.get("ts"))
+        if ts_val is not None:
+            age = _age_days(ts_val)
+            flag = "⚑ " if age > 7.0 and cfg.data.get("routes", True) else ""
+            print(f"  {flag}routes: last capture {str(cur.get('ts'))[:19]} ({age:.1f} d ago)")
+        else:
+            print("  routes: no capture yet")
+    except Exception:
+        pass
+
+    # Records export & sibling map freshness.
+    try:
+        from . import records as RC
+        for exp in RC.paths():
+            if not exp.is_file():
+                continue
+            try:
+                data = json.loads(exp.read_text(encoding="utf-8"))
+                gmeta = ((data.get("graph") or {}).get("metadata") or {}) if isinstance(data, dict) else {}
+                stamp = gmeta.get("written") or gmeta.get("generated")
+                ts_val = _parse_iso_ts(stamp) if stamp else exp.stat().st_mtime
+                age = _age_days(ts_val)
+                cases_note = ""
+                cases_p = exp.with_name("cases.json")
+                if cases_p.is_file():
+                    try:
+                        cdata = json.loads(cases_p.read_text(encoding="utf-8"))
+                        n_cases = sum(len(v) for v in (cdata.get("records") or {}).values()) + sum(
+                            len(v) for v in (cdata.get("paths") or {}).values()
+                        )
+                        cases_note = f", {n_cases} open case(s)"
+                    except (OSError, ValueError):
+                        pass
+                print(f"  records: {exp} ({age:.1f} d ago{cases_note})")
+            except (OSError, ValueError) as e:
+                print(f"  ⚑ records: {exp} unreadable ({e})")
+    except Exception:
+        pass
+
+    map_p = Path.home() / ".cache" / "scribe" / "map.json"
+    if map_p.is_file():
+        try:
+            mdata = json.loads(map_p.read_text(encoding="utf-8"))
+            built = ((mdata.get("graph") or {}).get("metadata") or {}).get("built")
+            ts_val = _parse_iso_ts(built) if built else map_p.stat().st_mtime
+            print(f"  map: {map_p} (built {built or core.day(ts_val)}, {_age_days(ts_val):.1f} d ago)")
+        except (OSError, ValueError):
+            pass
+
+    # Miss backlog.
+    try:
+        from . import misses as MS
+        mp = MS.log_path()
+        if mp and mp.is_file():
+            cnt = sum(1 for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+            print(f"  misses: {cnt} logged ({mp})")
+    except Exception:
+        pass
+
     mds = [b / ".claude" / "CLAUDE.md" for b in (Path.home(), Path.cwd())]
     has_block = any(md.exists() and CLAUDE_MD_BEGIN in md.read_text() for md in mds)
     for base in (Path.home(), Path.cwd()):
@@ -346,6 +477,7 @@ def cmd_doctor():
             if not has_block:
                 print(f"  no sieve block in {mds[0]}: Claude may skip the skill. `sieve install-skill` adds it")
     print("ok" if ok else "problems above")
+    return 0 if ok else 1
 
 
 CLAUDE_MD_BEGIN = "<!-- sieve:begin"
@@ -463,7 +595,14 @@ def main(argv=None):
     s.add_argument("file"); s.add_argument("where", help="a line number, or #N for the N-th section (see tree)")
     b = sp.add_parser("build", help="update the index"); b.add_argument("--full", action="store_true")
     sp.add_parser("stats", help="indexed documents by area")
-    sp.add_parser("doctor", help="check the install")
+    sp.add_parser("doctor", help="check the install and live state")
+    sc = sp.add_parser("scan", help="scan paths or staged git diff for caller-configured sensitive terms")
+    sc.add_argument("paths", nargs="*")
+    sc.add_argument("--terms-file", help="JSON ({tokens, patterns, allow}) or line-separated terms file")
+    sc.add_argument("--term", action="append", default=[], help="sensitive token (repeatable)")
+    sc.add_argument("--pattern", action="append", default=[], help="sensitive regex pattern (repeatable)")
+    sc.add_argument("--allow", action="append", default=[], help="case-insensitive allowlist entry (repeatable)")
+    sc.add_argument("--staged", action="store_true", help="scan only added lines in `git diff --cached -U0`")
     us = sp.add_parser("usage", help="summarise the local usage log"); us.add_argument("--days", type=int, default=14)
     ro = sp.add_parser("routes", help="what each find led to: learn from transcripts, stats, replay eval")
     ro.add_argument("action", choices=["learn", "stats", "eval", "misses"])
@@ -491,6 +630,10 @@ def main(argv=None):
     a.argv = sys.argv[1:] if argv is None else list(argv)      # gaps --transcript auto looks for this very call
     if a.cmd == "install-skill":                   # its exit code matters (installers, scripts)
         return cmd_install_skill(a)
+    if a.cmd == "doctor":
+        return cmd_doctor()
+    if a.cmd == "scan":
+        return cmd_scan(a)
     if a.cmd == "usage":
         from . import usage
         return usage.summary(a.days)
@@ -516,6 +659,43 @@ def main(argv=None):
         from . import usage
         info = out if isinstance(out, dict) else {}
         usage.record(a.cmd, a, time.time() - t0, info.get("results"), {k: v for k, v in info.items() if k != "results"})
+
+
+def cmd_scan(a):
+    from . import scan as SC
+    base_spec = dict(core.CFG.data.get("sensitive_terms") or {})
+    if a.terms_file:
+        file_spec = SC.load_terms_file(a.terms_file)
+        tokens = list(base_spec.get("tokens") or []) + list(file_spec.get("tokens") or [])
+        patterns = list(base_spec.get("patterns") or []) + list(file_spec.get("patterns") or [])
+        allow = list(base_spec.get("allow") or []) + list(file_spec.get("allow") or [])
+    else:
+        tokens = list(base_spec.get("tokens") or [])
+        patterns = list(base_spec.get("patterns") or [])
+        allow = list(base_spec.get("allow") or [])
+    tokens.extend(a.term or [])
+    patterns.extend(a.pattern or [])
+    allow.extend(a.allow or [])
+    rules, allowset = SC.rules_from_spec({"tokens": tokens, "patterns": patterns, "allow": allow})
+    if not rules:
+        print("scan: no terms configured (pass --terms-file, --term, --pattern, or set sensitive_terms in config)")
+        return 0
+    if a.staged:
+        try:
+            hits = SC.scan_staged(os.getcwd(), rules, allowset)
+        except RuntimeError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    else:
+        targets = a.paths or ["."]
+        hits = SC.scan_paths(targets, rules, allowset)
+    for h in hits:
+        print(f"{h.path}:{h.line}  {h.rule_id}  {h.message}")
+    if hits:
+        print(f"{len(hits)} hit(s) found")
+        return 1
+    print("scan: 0 hits")
+    return 0
 
 
 def _dispatch(a):

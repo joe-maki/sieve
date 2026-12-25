@@ -14,7 +14,7 @@ Retrieval only: string matching over files. A hit is a pointer for the agent to 
 import collections, datetime, fnmatch, glob, json, os, re, shlex, time
 from pathlib import Path
 
-from . import core
+from . import calls as CALLS, core
 
 MIN_LINE = 25                          # shorter lines are too generic to prove a section was read
 SUMMARY_NAMES = r"^(README|INDEX|SUMMARY|HANDOFF|STATUS|OVERVIEW|MEMORY|NOTES|CHANGELOG|CLAUDE)\b"
@@ -98,9 +98,10 @@ def _session_files(main):
     return [main] + sorted(main.with_suffix("").joinpath("subagents").rglob("*.jsonl"))
 
 
-def _running_commands(path):
-    """Shell commands of tool calls this transcript records with no result yet: the calls running now. Claude
-    Code writes a tool_use record before it runs the tool, so a running `sieve gaps` finds its own call."""
+def _running_calls(path):
+    """Tool calls, as (name, input), that a Claude Code transcript records with no result yet: the calls running
+    now. Claude Code writes a tool_use record before it runs the tool, so a running `sieve gaps` finds its own call,
+    made in the shell or through the MCP server."""
     try:
         with open(path, "rb") as fh:
             size = fh.seek(0, 2)
@@ -110,7 +111,7 @@ def _running_commands(path):
         return []
     if b"gaps" not in data:
         return []
-    calls, done = {}, set()
+    running, done = {}, set()
     for raw in data.decode("utf-8", "replace").splitlines():
         if '"tool_' not in raw:
             continue
@@ -126,12 +127,10 @@ def _running_commands(path):
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "tool_use" and d.get("type") == "assistant":
-                cmd = (b.get("input") or {}).get("command")
-                if isinstance(cmd, str):
-                    calls[b.get("id")] = cmd
+                running[b.get("id")] = (b.get("name") or "", b.get("input"))
             elif b.get("type") == "tool_result":
                 done.add(b.get("tool_use_id"))
-    return [cmd for i, cmd in calls.items() if i not in done]
+    return [call for i, call in running.items() if i not in done]
 
 
 def _ag_running_calls(path):
@@ -169,32 +168,24 @@ def _ag_running_calls(path):
     return last_calls
 
 
-_GAPS_VALUE_FLAGS = {"--transcript", "--seen", "-n", "--in", "--since", "--pool", "--json"}
-
-
 def _gaps_queries_from_argv(argv):
-    out, skip = [], False
+    """The wordings of a `gaps` call built by the MCP server, which puts them before any option."""
+    out = []
     for tok in argv[1:]:
-        if skip:
-            skip = False
-            continue
-        if tok in _GAPS_VALUE_FLAGS:
-            skip = True
-            continue
         if tok.startswith("-"):
-            continue
+            break
         out.append(tok)
     return out
 
 
-def _ag_call_matches(name, args, argv):
-    if name == "run_command":
-        cmd = args.get("CommandLine") or args.get("command") or ""
-        return isinstance(cmd, str) and runs_this(cmd, argv)
-    if name == "sieve_gaps" or name.endswith("_sieve_gaps") or name.endswith(":sieve_gaps"):
+def _call_matches(name, args, argv):
+    """Is this recorded tool call (Claude Code or Antigravity) the `sieve gaps` run with these arguments?"""
+    name, args = CALLS.unwrap(name, args)
+    if CALLS.sieve_tool(name) == "sieve_gaps":
         w = args.get("wordings") or args.get("queries") or []
         return isinstance(w, list) and [str(x) for x in w] == _gaps_queries_from_argv(argv)
-    return False
+    cmd = args.get("CommandLine") or args.get("command")
+    return isinstance(cmd, str) and runs_this(cmd, argv)
 
 
 def _tokens(text):
@@ -265,28 +256,28 @@ def auto_transcript(argv, cwd=None, tries=3):
     cutoff = time.time() - FOLDER_HOURS * 3600
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
     mains = glob.glob(str(projects / "*" / f"{sid}.jsonl")) if sid and re.fullmatch(r"[\w-]{8,80}", sid) else []
-    cc_cands = []
-    where = ""
-    if mains:
-        cc_cands = [p for m in mains for p in _session_files(m)]
-        where = f"session {sid} and its {len(cc_cands) - len(mains)} subagent transcripts"
-    else:
-        cwd = os.path.realpath(cwd or os.getcwd())
-        folder = projects / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-        if folder.is_dir():
-            for m in folder.glob("*.jsonl"):
-                cc_cands += [p for p in _session_files(m) if p.exists() and p.stat().st_mtime >= cutoff]
-            where = f"{len(cc_cands)} transcripts for {cwd} touched in the last {FOLDER_HOURS} h"
+    cwd = os.path.realpath(cwd or os.getcwd())
+    cc_cands = [p for m in mains for p in _session_files(m)]
+    where = f"session {sid} and its {len(cc_cands) - len(mains)} subagent transcripts" if mains else ""
+    # An MCP server outlives the session it was started in (after /clear its session id is an old one), so the
+    # folder's recent transcripts are candidates too. The match on this very running call still decides.
+    folder = projects / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    if (not mains or os.environ.get("SIEVE_MCP")) and folder.is_dir():
+        near = [p for m in folder.glob("*.jsonl") for p in _session_files(m)
+                if p.exists() and p.stat().st_mtime >= cutoff and p not in cc_cands]
+        cc_cands += near
+        near_txt = f"{len(near)} transcripts for {cwd} touched in the last {FOLDER_HOURS} h"
+        where = f"{where} and {near_txt}" if where else near_txt
     ag_cands = _ag_candidates(cutoff)
     if not cc_cands and not ag_cands:
-        return None, f"no Claude Code transcripts for {cwd or os.path.realpath(os.getcwd())}"
+        return None, f"no Claude Code transcripts for {cwd}"
     if not where:
         where = f"{len(ag_cands)} Antigravity transcripts touched in the last {FOLDER_HOURS} h"
     elif ag_cands:
         where = f"{where} and {len(ag_cands)} Antigravity transcripts"
     for k in range(tries):
-        hits = [str(p) for p in cc_cands if any(runs_this(cmd, argv) for cmd in _running_commands(p))]
-        hits += [str(p) for p in ag_cands if any(_ag_call_matches(n, a, argv) for n, a in _ag_running_calls(p))]
+        hits = [str(p) for p in cc_cands if any(_call_matches(n, a, argv) for n, a in _running_calls(p))]
+        hits += [str(p) for p in ag_cands if any(_call_matches(n, a, argv) for n, a in _ag_running_calls(p))]
         if len(hits) == 1:
             return hits[0], ""
         if len(hits) > 1:

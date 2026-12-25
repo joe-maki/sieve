@@ -16,7 +16,7 @@ import datetime, fnmatch, glob, hashlib, json, math, os, re, shlex, sqlite3, sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import core
+from . import calls as CALLS, core
 
 V = 1
 TRANSCRIPT_GLOBS = [
@@ -32,7 +32,6 @@ _AG_META = re.compile(
     r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
     re.S,
 )
-_MCP_SIEVE_TOOLS = ("sieve_find", "sieve_wide", "sieve_show", "sieve_tree", "sieve_lineage", "sieve_stale", "sieve_gaps")
 # user records that hold text but are not the user asking something: hand-backs, notifications, injected context
 NOT_TURNS = ("<task-notification>", "<system-reminder>", "Another Claude session sent a message", "<agent-message",
              "[Request interrupted", "<local-command", "<command-", "Caveat:")
@@ -285,25 +284,9 @@ def ag_user_text(content):
     return _AG_META.sub("", content).strip()
 
 
-def mcp_sieve_tool(name):
-    """Canonical sieve MCP tool name (e.g. 'sieve_find') if `name` is one, else None."""
-    if not isinstance(name, str):
-        return None
-    for suffix in _MCP_SIEVE_TOOLS:
-        if name == suffix or name.endswith("_" + suffix) or name.endswith(":" + suffix):
-            return suffix
-    return None
-
-
-def _ag_tool_steps(name, args, cwd, exts):
-    if not isinstance(args, dict):
-        return []
-    if name in ("read_file", "view_file"):
-        p = args.get("Path") or args.get("AbsolutePath") or args.get("path") or ""
-        return [("open", _resolve(str(p), cwd))] if p else []
-    if name == "run_command":
-        return bash_steps(str(args.get("CommandLine") or args.get("command") or ""), cwd, exts)
-    mcp = mcp_sieve_tool(name)
+def _mcp_steps(name, args, cwd):
+    """Steps of a sieve call made through the MCP server, in either harness."""
+    mcp = CALLS.sieve_tool(name)
     if mcp == "sieve_find":
         w = args.get("wordings") or args.get("queries") or []
         return [("find", [str(x) for x in w])] if isinstance(w, list) and w else []
@@ -314,6 +297,16 @@ def _ag_tool_steps(name, args, cwd, exts):
         p = args.get("file") or args.get("path") or ""
         return [("open", _resolve(str(p), cwd))] if p else []
     return []
+
+
+def _ag_tool_steps(name, args, cwd, exts):
+    name, args = CALLS.unwrap(name, args)
+    if name in ("read_file", "view_file"):
+        p = args.get("Path") or args.get("AbsolutePath") or args.get("path") or ""
+        return [("open", _resolve(str(p), cwd))] if p else []
+    if name == "run_command":
+        return bash_steps(str(args.get("CommandLine") or args.get("command") or ""), cwd, exts)
+    return _mcp_steps(name, args, cwd)
 
 
 def read_transcript(path, docs, taint=None):
@@ -454,7 +447,9 @@ def read_transcript(path, docs, taint=None):
                 elif name == "Bash":
                     steps = bash_steps(inp.get("command") or "", cwd, exts)
                 else:
-                    continue
+                    steps = _mcp_steps(*CALLS.unwrap(name, inp), cwd)
+                    if not steps:
+                        continue
                 apply_steps(steps, ts, pending.setdefault(b.get("id"), []))
     close()
     return finds, tainted

@@ -521,6 +521,12 @@ class Routes(unittest.TestCase):
             held.close()
         self.assertEqual(self.learn()["finds"], 1)
 
+    def test_mcp_calls_become_steps_in_either_harness(self):
+        for name, args in (("mcp__sieve-scribe__sieve_find", {"wordings": ["w x"]}),
+                           ("call_mcp_tool", {"ToolName": "sieve_find", "Arguments": {"wordings": ["w x"]}})):
+            self.assertEqual(routes._ag_tool_steps(name, args, "", (".md",)), [("find", ["w x"])])
+        self.assertEqual(routes._ag_tool_steps("call_mcp_tool", {"ToolName": "scribe_brief", "Arguments": {}}, "", ()), [])
+
     def test_antigravity_transcript_mcp_and_read_file(self):
         ag = Path(self.d) / "antigravity" / "brain" / "conv-1234-abcd" / ".system_generated" / "logs" / "transcript_full.jsonl"
         ag.parent.mkdir(parents=True, exist_ok=True)

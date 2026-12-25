@@ -47,6 +47,8 @@ DEFAULTS = {
     # default export if it exists. find shows them as a RECORDED block and tags the results they cite.
     "records_graphs": None,
     "records_skip_owned": True,     # don't index the folders an export says its keeper owns (records, pages, review)
+    # optional caller-injected sensitive-term rules for `sieve scan` (tokens/patterns/allow; empty by default)
+    "sensitive_terms": {},
 }
 BM25_W = (2.0, 1.5, 4.0, 1.0)                        # path, breadcrumb, title, body
 RRF_K = 60                                           # the usual reciprocal-rank-fusion constant

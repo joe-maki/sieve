@@ -104,6 +104,26 @@ class TranscriptAuto(unittest.TestCase):
         path, why = G.auto_transcript(ARGV, cwd=self.cwd, tries=1)
         self.assertEqual(path, subs[0], why)
 
+    def test_mcp_call_is_found_in_either_harness(self):
+        """Claude Code names the MCP tool; Antigravity wraps it in call_mcp_tool (shape from real transcripts)."""
+        w = {"wordings": ["throughput gate", "queue depth"]}
+        def cc(name, inp):
+            return {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "m1", "name": name, "input": inp}]}}
+        tr = Path(self.cwd) / "one.jsonl"
+        gaps_tool = "mcp__sieve-scribe__sieve_gaps"
+        for argv in (ARGV, ARGV + ["--seen", "a.md", "b.md", "-n", "5"]):
+            transcript(tr, [cc(gaps_tool, w)])
+            self.assertTrue(any(G._call_matches(n, a, argv) for n, a in G._running_calls(tr)))
+        for silent in ([cc(gaps_tool, {"wordings": ["other"]})], [cc("mcp__x__sieve_find", w)],
+                       [cc(gaps_tool, w), result("m1")]):
+            transcript(tr, silent)
+            self.assertFalse(any(G._call_matches(n, a, ARGV) for n, a in G._running_calls(tr)))
+        for args in (w, json.dumps(w)):
+            ag = {"ServerName": "sieve-scribe", "ToolName": "sieve_gaps", "Arguments": args}
+            self.assertTrue(G._call_matches("call_mcp_tool", ag, ARGV))
+        self.assertFalse(G._call_matches("call_mcp_tool", {"ToolName": "sieve_show", "Arguments": w}, ARGV))
+
     def test_runs_this(self):
         os.environ["W"] = "queue depth"
         want = ARGV
