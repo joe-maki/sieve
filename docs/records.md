@@ -40,3 +40,45 @@ arrive through the block with their check state.
 | `records_skip_owned` | `true` (default) / `false` |
 
 A broken or missing export never breaks `find`: the block is simply absent.
+
+## Writing a custom exporter
+
+Any record keeper (not only `scribe`) can plug into `find`'s `RECORDED` block by writing a JSON Graph Format file
+and adding its path to `records_graphs` in `~/.config/sieve/config.json`:
+
+```json
+{
+  "graph": {
+    "metadata": {
+      "built": "2026-01-20T18:05:00",
+      "owned": ["/abs/path/to/records", "/abs/path/to/pages"],
+      "with_checks": true
+    },
+    "nodes": {
+      "ws#F-041": {
+        "label": "Warmup cut p95 from 840 ms to 310 ms",
+        "metadata": {
+          "record": "F-041",
+          "kind": "finding",
+          "status": "current",
+          "text": "Warmup cut p95 from 840 ms to 310 ms on the staging replay.",
+          "checks": [],
+          "page": "/abs/path/to/pages/projects/X-003.md",
+          "members": ["F-041"]
+        }
+      }
+    },
+    "edges": [
+      {
+        "source": "ws#F-041",
+        "target": "/abs/path/to/work/2026-01-12-warmup/REPORT.md",
+        "relation": "cites",
+        "metadata": {"lines": "14-19"}
+      }
+    ]
+  }
+}
+```
+
+Folders listed in `metadata.owned` are automatically excluded from indexing when `records_skip_owned` is `true`,
+so summaries appear only in the checked `RECORDED` block rather than outranking source documents.

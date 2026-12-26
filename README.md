@@ -1,7 +1,7 @@
 # sieve
 
-**Local search and a project map for the working documents your LLM projects pile up, with a Claude Code skill
-that teaches the agent to use them.**
+**Local search and a project map for the working documents your LLM projects pile up, usable from Claude Code,
+Antigravity, Codex CLI, Cursor, or any shell.**
 
 ## What it is
 
@@ -12,8 +12,9 @@ that teaches the agent to use them.**
   its record graph, `find` shows the checked records on the question first (a RECORDED block) and tags each result
   that records cite with their live state. The project map that used to live here (`sieve carto`) moved into
   scribe as `scribe map` / `scribe related`, where it is joined with the records.
-- **A Claude Code skill** that tells the agent when to search, how to word a search, and which check to run
-  before trusting what it found.
+- **Agent integrations:** a Claude Code skill (`sieve install-skill`), plus a local stdio MCP server and lifecycle
+  hooks via companion [`scribe`](https://github.com/joe-maki/scribe) (`scribe setup`) for Antigravity, Claude Code,
+  Codex CLI, and Cursor.
 
 ## Why
 
@@ -118,6 +119,10 @@ And what it doesn't do:
 | [configuration.md](docs/configuration.md) | config keys and the files sieve writes |
 | [privacy.md](docs/privacy.md) | what sieve keeps, what leaves your machine, how to delete it |
 | [evaluation.md](docs/evaluation.md) | how well each part works, and what didn't help |
+
+When pairing `sieve` with `scribe`, see `scribe`'s [setup guide](https://github.com/joe-maki/scribe/blob/main/docs/setup.md),
+[autofill guide](https://github.com/joe-maki/scribe/blob/main/docs/autofill.md), and
+[extending cookbook](https://github.com/joe-maki/scribe/blob/main/docs/extending.md).
 
 ## Development
 

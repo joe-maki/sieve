@@ -30,12 +30,13 @@ installed from.
 
 Once `command -v sieve` prints a path, run `sieve doctor` to check the rest.
 
-## Learning from Claude Code sessions (optional)
+## Connect your agent harness
 
-`sieve routes learn` (and scribe's `map learn`) read Claude Code's transcripts, which Claude Code deletes after
-`cleanupPeriodDays` (30 by default). Hooks in `~/.claude/settings.json` learn automatically: a Stop hook learns
-each turn as it finishes, and a SessionEnd hook covers `/clear`, `/resume` and exit. If the hook's shell can't
-find `sieve`, use the full path `command -v sieve` prints.
+### Claude Code (CLI skill)
+
+`sieve install-skill` adds the skill to `~/.claude/skills/sieve` and a when-to-load block to `~/.claude/CLAUDE.md`.
+For session learning hooks (optional), add the snippet below to `~/.claude/settings.json` (if the hook's shell can't
+find `sieve`, use the full path `command -v sieve` prints):
 
 ```json
 {"hooks": {
@@ -45,4 +46,21 @@ find `sieve`, use the full path `command -v sieve` prints.
     "command": "sieve routes learn --hook >/dev/null 2>&1 || true"}]}]}}
 ```
 
-See [routes.md](routes.md) for what is captured and [privacy.md](privacy.md) for what is kept.
+`sieve routes learn` (and scribe's `map learn`) read Claude Code transcripts (deleted after `cleanupPeriodDays`,
+30 by default) and Antigravity transcripts. See [routes.md](routes.md) for what is captured and
+[privacy.md](privacy.md) for what is kept.
+
+### Antigravity, Codex CLI, and Cursor (via `scribe`)
+
+If you also use [`scribe`](https://github.com/joe-maki/scribe), run `scribe setup` to wire both `sieve_*` and
+`scribe_*` tools over local stdio MCP (plus lifecycle hooks):
+
+```sh
+scribe setup --harness antigravity --apply    # writes ~/.gemini/config/plugins/sieve-scribe/
+scribe setup --harness claude                 # prints MCP + hooks snippet for ~/.claude/settings.json
+scribe setup --harness codex                  # prints MCP + hook commands for Codex CLI
+scribe setup --harness cursor                 # prints ~/.cursor/mcp.json and ~/.cursor/hooks.json snippets
+```
+
+This avoids terminal sandbox friction and automatically runs `sieve routes learn --hook` alongside `scribe watch`
+on `Stop`. See `scribe`'s [setup guide](https://github.com/joe-maki/scribe/blob/main/docs/setup.md) for details.

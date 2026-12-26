@@ -57,3 +57,22 @@ sieve never indexes these files or the `wide/` folder, wherever the config puts 
 writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
 characters is skipped at index time, so a copy saved into an indexed folder can't turn into a document that cites
 everything.
+
+## Extending `sieve`
+
+`sieve` stays local and model-free. Four clean extension points let you adapt it to custom workflows:
+
+1. **Keep outputs indexed selectively (`skip` + `keep_names_re`):** ignore noisy run/build folders while still
+   indexing headline write-ups inside them:
+   ```json
+   "skip": [{"why": "run outputs", "globs": ["/Users/me/projects/*/runs/*"], "keep_names_re": "^(README|REPORT|RESULTS)[^/]*\\.md$"}]
+   ```
+2. **Exclude generated files (`sieve:generated`):** start any script-generated markdown file with
+   `<!-- sieve:generated -->` (or a JSONL file's first line with `{"_": "sieve:generated"}`) and `sieve` skips it
+   automatically.
+3. **Custom transcript sources (`routes_transcripts`):** pass globs pointing at any harness transcript layout that
+   matches the supported JSONL format (Claude Code or Antigravity).
+4. **Custom summary detection (`summary_globs`) and status flags (`status_regex`):** override which files `gaps`
+   treats as summaries and which prose markers raise `⚑` flags.
+5. **External record keepers (`records_graphs`):** any tool can export a JSON Graph Format file matching
+   [records.md](records.md) to appear in `find`'s `RECORDED` block without modifying `sieve`.
