@@ -19,7 +19,9 @@ does), so prefer `pipx` or `uv`.
 
 ## Optional Tiers (Zero Core Dependency Bloat)
 
-`sieve` core keeps `dependencies = []` (Python 3.9+ standard library only). Everything heavier is opt-in:
+`sieve` core keeps `dependencies = []` (Python 3.9+ standard library only). Everything heavier is opt-in (or walk
+through every choice interactively with `scribe`'s [configurator.html](https://github.com/joe-maki/scribe/blob/main/docs/configurator.html)
+/ `scribe setup --ui`):
 
 | Tier | What it adds | How to enable / install | Approx. disk |
 |---|---|---|---|

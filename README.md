@@ -85,6 +85,26 @@ found, or you want the optional session hooks, see [docs/install.md](docs/instal
 
 More: [docs/how-it-works.md](docs/how-it-works.md), [docs/records.md](docs/records.md).
 
+## Optional Office/PDF & tiny local model sidecars
+
+Core `sieve` stays pure-stdlib, zero-model, and offline. Everything heavier is strictly opt-in and lives decoupled
+beside the SQLite index (details and disk sizes in [docs/install.md](docs/install.md#optional-tiers-zero-core-dependency-bloat)):
+
+- **Office / charts / SmartArt (zero deps, `office_pdf: true`):** pure-stdlib extraction for `.docx`, `.xlsx`,
+  and `.pptx`, including embedded charts, SmartArt, and speaker notes. Add `"sieve-docs[pdf-lite]"` (`pypdf`) for
+  PDF text or `"sieve-docs[pdf]"` (`pymupdf` + `pillow`) for per-page visual-region tracking (`⚑ N unextracted visual(s)`).
+- **Tiny local embeddings (`sieve semantic setup`):** `minishlab/potion-retrieval-32M` via `model2vec` in an
+  isolated `~/.cache/sieve/semantic-venv` (~200 MB, CPU-only, ~12 MB fp16 doc vectors, `<1 ms/query`). Fused with
+  BM25 (`alpha = 0.35`) over prose docs only so JSON doesn't flood results. Disable once with `--no-semantic`.
+- **Two-speed tiny local vision (`sieve visual setup`):** fast `ibm-granite/granite-docling-258M-mlx` (~5 s/crop),
+  auto-escalating to `mlx-community/Qwen3-VL-2B-Instruct-4bit` (~25 s/crop) on diagrams, empty rubric/Harvey-ball
+  cells, repetition loops, or missed footnotes — or `"backend": "cmd"` (Ollama / `llama.cpp` / custom CLI, zero
+  Python ML deps). Derived text is always tagged `visual-extract (unverified)`.
+
+Want an interactive picker that explains each tier and outputs a compact `SS1-…` setup code? Open `scribe`'s
+[docs/configurator.html](https://github.com/joe-maki/scribe/blob/main/docs/configurator.html) (or run
+`scribe setup --ui`).
+
 ## Behind the scenes
 
 - **The index keeps itself current.** `find` and the other commands re-index changed files as they run.
