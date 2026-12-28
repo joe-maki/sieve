@@ -41,6 +41,7 @@ sieve init ~/projects ~/notes                            # the folders to index;
 sieve install-skill                                      # the Claude Code skill, plus a block in ~/.claude/CLAUDE.md
                                                          # saying when to load it
 sieve doctor                                             # checks Python, FTS5, config, roots, index and skill
+sieve discover [status|list|baseline|ignore|unignore]    # optional rule-based auto-discovery of new projects
 ```
 
 Then ask Claude Code things like *"what do we know about the flaky tests?"*, *"did we already try caching the
@@ -59,9 +60,10 @@ found, or you want the optional session hooks, see [docs/install.md](docs/instal
    document sits beside its data or summarises other documents, how many citation steps it is from data, who cites
    it, and whether another document calls it superseded. `lineage` and `stale` set a document's claims against the
    folders it cites and the newer documents around it.
-4. **Wider.** For surveys, `sieve wide` prepares three short lists (the threads of work, the documents in the
-   chosen threads, the best passages) and a small subagent the agent launches picks from each, reaching facets
-   nobody thought to search. `gaps` lists what matched but was never read.
+4. **Wider.** For surveys, `sieve wide` defaults to 2 cheap-subagent steps (`scribe map` + damped-PPR graph
+   expansion → shelf of documents in picked threads), adds an optional 3rd bridge-wordings step with `--deep`,
+   and offers a zero-subagent mode with `--fast` (graph PPR + matching scribe records + semantic units when
+   active). `gaps` lists what matched but was never read.
 5. **Records.** If a record keeper exports a record graph ([records.md](docs/records.md)), `find` prints the
    records that match the question before the results, and tags results that records cite. sieve never indexes
    the keeper's own folders: what they say arrives checked, in the block, not as documents that mention
@@ -100,12 +102,16 @@ What each file holds and how to delete it: [docs/configuration.md](docs/configur
 
 And what it doesn't do:
 
-- It is keyword search: if none of your wordings uses a document's words, `find` won't find it. Write several.
-- Code, files over 2 MB, dataset folders, Office and PDF files aren't searched; grep them.
+- It is keyword search by default: if none of your wordings uses a document's words, `find` won't find it. Write
+  grouped probes or several wordings (or opt into the local semantic sidecar via `sieve semantic setup`).
+- Code, files over 2 MB, and dataset folders aren't searched; grep them. Office (`.docx`, `.xlsx`, `.pptx`) and
+  PDF files are skipped by default unless you enable `"office_pdf": true` (and optional `sieve visual setup` for
+  two-speed local PDF graphic extraction).
 - Lineage relies on documents naming their files. Status flags (⚑) come from words like "superseded" near a link
-  and are often about something else on the line.
-- Wide casts need an agent that can launch subagents; routes, run capture and `sieve miss` read Claude Code and
-  Antigravity transcripts (`~/.claude/projects/` and `~/.gemini/antigravity*/brain/`).
+  and are often about something else on the line (or from YAML frontmatter `status:` / `next_review:`).
+- Multi-step wide casts (`sieve wide`, `--deep`) need an agent that can launch subagents; use `sieve wide --fast`
+  for zero-subagent expansion. Routes, run capture and `sieve miss` read Claude Code and Antigravity transcripts
+  (`~/.claude/projects/` and `~/.gemini/antigravity*/brain/`).
 
 ## Documentation
 
@@ -120,7 +126,10 @@ And what it doesn't do:
 | [privacy.md](docs/privacy.md) | what sieve keeps, what leaves your machine, how to delete it |
 | [evaluation.md](docs/evaluation.md) | how well each part works, and what didn't help |
 
-When pairing `sieve` with `scribe`, see `scribe`'s [setup guide](https://github.com/joe-maki/scribe/blob/main/docs/setup.md),
+When pairing `sieve` with `scribe` — especially when configuring a custom domain or asking an agent to set up the
+stack — start with `scribe`'s
+[agent onboarding playbook](https://github.com/joe-maki/scribe/blob/main/docs/agent-onboarding.md), then
+[setup guide](https://github.com/joe-maki/scribe/blob/main/docs/setup.md),
 [autofill guide](https://github.com/joe-maki/scribe/blob/main/docs/autofill.md), and
 [extending cookbook](https://github.com/joe-maki/scribe/blob/main/docs/extending.md).
 

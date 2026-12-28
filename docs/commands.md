@@ -3,11 +3,17 @@
 [← README](../README.md) · Every command and flag. [The skill](../src/sieve/skill/SKILL.md) says which to run when.
 
 ```
-sieve find "wording" ["another wording" ...]   ranked documents, best sections, lineage tag per document,
-     -n 15  --in PATH_PART  --since YYYY-MM-DD  --recent  --all-terms
-                          the newest of the top 30, a ⚑ when a document's folder changed after it, the
-                          next steps this result calls for (lineage on hubs, stale on moved-on docs, gaps),
-                          and the next best results grouped by area. --recent: the 50 most relevant, newest first
+sieve find "(topic|syn*) (facet|term*)" ["another probe" ...]   ranked documents, best sections, lineage tag per document,
+     -n 15  --in PATH_PART  --since YYYY-MM-DD  --recent  --all-terms  --no-semantic
+                          grouped probes: space = AND between groups, | = OR within a group, * = prefix stem,
+                          "..." = exact phrase (falls back to flat OR on 0 hits). Plain wordings strip unquoted
+                          stopwords; data files are downweighted unless a wording names a data extension,
+                          snake_case field, or dotted key. Output includes newest of top 30, ⚑ folder-changed
+                          flags, frontmatter status/review-overdue and PDF visual badges, `LINKED UNITS` (from
+                          scribe's map.json), `PAST ROUTES` (from routes.jsonl), unindexed file hints
+                          (`skipped_hints`), next steps (lineage on hubs, stale on moved-on docs, gaps), and
+                          next best by area. --recent: the 50 most relevant, newest first. --no-semantic skips
+                          the optional local semantic sidecar
 sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
                           citation path to data, status words, and paths it cites that are missing now
 sieve stale FILE          is it still true on disk? its count and status claims beside the folders it cites,
@@ -19,9 +25,11 @@ sieve gaps "w1" "w2" ... --transcript auto
                           documents it opened but mostly skipped, and sections whose numbers no summary
                           carries or carries differently. `auto` = the session's or subagent's transcript
                           that records this very call as running; if none does, nothing counts as read
-sieve wide "QUESTION" -w "w1" "w2" ...   then   sieve wide --next RUN   (after each subagent)
-                          one level wider for surveys: a thread map, a shelf of documents in the picked
-                          threads, and bridge wordings; a cheap subagent makes each choice
+sieve wide "QUESTION" -w "w1" "w2" ... [--fast | --deep]   then   sieve wide --next RUN   (after each subagent)
+                          one level wider for surveys: defaults to 2 steps (scribe map + graph PPR → shelf of
+                          documents in picked threads), each choice made by a cheap subagent. --deep adds the
+                          optional 3rd bridge-wordings step; --fast runs with 0 subagents (graph PPR + matching
+                          scribe records + semantic units when the sidecar is active)
 sieve miss "QUESTION" --doc PATH[:LINE] [--doc ...] [--why TEXT] [--cause CAUSE] [--session ID]
 sieve miss --list [--days N]
                           log a document an answer missed; sieve adds the session's finds and wide runs,
@@ -36,9 +44,17 @@ sieve routes learn [--full] [--hook] | stats | eval [--json FILE] | misses [--da
                           what each find led to, learned from Claude Code transcripts (routes.md)
 sieve init FOLDER ... [--force] [--no-build]    write a config for these folders and build the index
 sieve add-root FOLDER     index one more folder
-sieve build [--full]      update the index (find and the other commands also update it as they run)
+sieve discover [run|list|status|baseline|ignore|unignore] [PATH ...] [--dry-run] [--apply] [--recheck] [--why T] [--json]
+                          optional rule-based auto-discovery of new projects under configured directories
+sieve build [--full]      update the index (and semantic sidecar if enabled; find also refreshes as it runs)
+sieve semantic setup|build|status|on|off [--model ID] [--venv DIR] [--full]
+                          optional local semantic sidecar (`potion-retrieval-32M` via `model2vec`, CPU-only)
+sieve visual setup|build|status|on|off [--model ID] [--escalate-model ID] [--no-escalate] [--venv DIR] [--full] [--limit N] [--file SUBSTR]
+                          optional two-speed local PDF visual extraction sidecar (derived text marked unverified)
+sieve scan [PATHS...] [--staged] [--json]
+                          scan paths or staged git diff for caller-configured `sensitive_terms`
 sieve stats               indexed documents by area
-sieve doctor              check the install
+sieve doctor              check the install and live state (index, links, semantic, discover, miss backlog)
 sieve install-skill [--project DIR] [--no-claude-md]   install the skill into ~/.claude/skills (or
                           DIR/.claude/skills) and its when-to-load block into the matching .claude/CLAUDE.md
 ```

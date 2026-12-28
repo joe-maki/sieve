@@ -2,7 +2,9 @@
 
 [← README](../README.md)
 
-Capture and measurement only: nothing here changes what `find` shows.
+Capture, measurement, and an optional inline `PAST ROUTES` block: when enough history exists in `routes.jsonl`
+(and `routes_show` is enabled — on by default under the user's config), `sieve find` prints up to 5 documents
+opened after similar past finds in a separate block after the results. It is never merged into BM25 ranking.
 
 `sieve routes learn` reads Claude Code's transcripts (`~/.claude/projects/`, subagents included) and Antigravity's
 transcripts (`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript_full.jsonl`), and appends to

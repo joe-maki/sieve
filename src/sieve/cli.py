@@ -3,7 +3,7 @@
   sieve init FOLDER [FOLDER ...]       write a config that indexes these folders, then build
   sieve add-root FOLDER                index one more folder
   sieve discover [ACTION] [PATH ...]   watch configured dirs for new projects (run|list|status|baseline|ignore|unignore)
-  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms]
+  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms] [--no-semantic]
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
@@ -13,9 +13,12 @@
                                        log a document an answer missed (sieve fills in the session's finds)
   sieve carto ...                      moved to scribe (2026-12-14): `scribe map ...`
   sieve gaps "wording" ... --transcript auto   matching sections never read; summaries missing their numbers
-  sieve wide "QUESTION" -w "wording" ...  /  sieve wide --next RUN
-                                       one level wider for surveys: thread map → shelf → bridge wordings, each
-                                       choice made by a cheap subagent the host agent launches (see the skill)
+  sieve wide "QUESTION" -w "wording" ... [--fast|--deep]  /  sieve wide --next RUN
+                                       one level wider for surveys: 2-step scribe map → shelf (or --fast 0-subagent,
+                                       --deep 3-step with bridge wordings); cheap subagents make each choice
+  sieve semantic setup|build|status|on|off     optional local semantic sidecar (potion-retrieval-32M via model2vec)
+  sieve visual setup|build|status|on|off       optional two-speed local PDF visual extraction sidecar
+  sieve scan [PATHS...] [--staged] [--json]    scan paths or staged diff for caller-configured sensitive terms
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
   sieve install-skill [--project DIR] [--no-claude-md]  the skill (default ~/.claude/skills/sieve) + CLAUDE.md block
