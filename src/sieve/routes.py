@@ -768,8 +768,8 @@ def _terms(wordings):
 
 
 def _fts_query(q):
-    words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', q)]
-    return " OR ".join('"%s"' % w.replace('"', "") for w in words) if words else None
+    primary, fallback, _ = core.parse_query(q)
+    return fallback or primary or None
 
 
 def gate_line(eligible, hits, pop):
@@ -891,6 +891,93 @@ def misses(days=14, show=print):
             show(f"  {o['doc']}{'  (cited in the answer)' if o.get('cited') else ''}")
     show("\nThe ones the answer needed: log with  sieve miss \"QUESTION\" --doc PATH --why \"...\" --session SESSION")
     return rows
+
+
+_ROUTE_CACHE = {}  # (store_path, mtime) -> (finds_list, sessions_of, db_rows)
+
+
+def _show_enabled():
+    val = core.CFG.data.get("routes_show")
+    if val is not None:
+        return bool(val)
+    return os.path.normpath(str(core.CFG.path)) == os.path.normpath(str(core.CONFIG_PATH))
+
+
+def block(wordings, shown_paths, n=BLOCK, min_finds=5):
+    """Separate `PAST ROUTES` block for `sieve find`, using the gate-winning `fts-idf` matcher.
+
+    Never mutates or merges into `find`'s main ranking. Returns `(lines, picked_abs_paths)`.
+    """
+    if not _show_enabled() or not wordings:
+        return [], []
+    sp = store_path()
+    if not sp.is_file():
+        return [], []
+    try:
+        st = os.stat(sp)
+    except OSError:
+        return [], []
+    ck = (str(sp), st.st_mtime)
+    if ck not in _ROUTE_CACHE:
+        _ROUTE_CACHE.clear()
+        finds = [f for f in fold(read_store(sp)).values() if not f.get("anchor") and f.get("opens")]
+        sessions_of = defaultdict(set)
+        for f in finds:
+            for o in f["opens"]:
+                sessions_of[o["doc"]].add(f["session"])
+        _ROUTE_CACHE[ck] = (finds, sessions_of)
+    finds, sessions_of = _ROUTE_CACHE[ck]
+    if len(finds) < min_finds:
+        return [], []
+
+    live = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    other = [(i, f) for i, f in enumerate(finds) if not live or f["session"] != live]
+    if not other:
+        return [], []
+    db = sqlite3.connect(":memory:")
+    db.execute("create virtual table e using fts5(w, tokenize='porter unicode61')")
+    db.executemany("insert into e(rowid, w) values(?, ?)", [(i + 1, " ".join(f["wordings"])) for i, f in other])
+    ok = {i for i, _ in other}
+    fused = Counter()
+    for q in wordings:
+        fq = _fts_query(q)
+        if not fq:
+            continue
+        try:
+            hits = [r - 1 for (r,) in db.execute("select rowid from e where e match ? order by bm25(e)", (fq,))]
+        except sqlite3.OperationalError:
+            continue
+        for r, i in enumerate([i for i in hits if i in ok], 1):
+            fused[i] += 1.0 / (core.RRF_K + r)
+    db.close()
+    if not fused:
+        return [], []
+
+    shown_norm = {os.path.normpath(untilde(p)) for p in (shown_paths or ())}
+    total_s = max(1, len({f["session"] for _, f in other}))
+    m1 = Counter()
+    similar_cnt = Counter()
+    for i, s in fused.items():
+        for o in finds[i]["opens"]:
+            d = o["doc"]
+            m1[d] += s
+            similar_cnt[d] += 1
+    m2 = {d: s * math.log(1 + total_s / max(1, len(sessions_of[d]))) for d, s in m1.items()}
+    picked, abs_out = [], []
+    for d, _ in sorted(m2.items(), key=lambda kv: (-kv[1], kv[0])):
+        ap = os.path.normpath(untilde(d))
+        if ap in shown_norm or not os.path.exists(ap):
+            continue
+        picked.append((d, similar_cnt[d]))
+        abs_out.append(ap)
+        if len(picked) >= n:
+            break
+    if not picked:
+        return [], []
+    lines = [f"PAST ROUTES (similar past finds opened these, not in top {len(shown_paths or ())} above):"]
+    for d, cnt in picked:
+        lines.append(f"  {d}  (opened after {cnt} similar find{'s' if cnt != 1 else ''})")
+    return lines, abs_out
 
 
 def stats(show=print):

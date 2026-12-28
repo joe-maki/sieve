@@ -563,6 +563,32 @@ class Routes(unittest.TestCase):
         self.assertFalse(opens[routes.tilde(self.B)]["in_shown"])
         self.assertTrue(opens[routes.tilde(self.B)]["cited"])
 
+    def test_past_routes_block_isolation_and_filter(self):
+        # Test config defaults routes_show off unless enabled
+        self.assertEqual(routes.block(["widget speed"], [self.A]), ([], []))
+        sp = routes.store_path()
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        evs = []
+        for k in range(6):
+            fid = f"f_hist_{k}"
+            evs.append({"ev": "find", "v": 1, "id": fid, "session": f"sess-{k}", "call_ts": iso(k),
+                        "wordings": ["widget speed benchmark"], "shown": [routes.tilde(self.A)], "shown_src": "transcript"})
+            evs.append({"ev": "open", "v": 1, "find": fid, "doc": routes.tilde(self.B),
+                        "sha": "x", "in_shown": False, "shown_by": "", "cited": True, "open_ts": iso(k + 1)})
+        sp.write_text("".join(json.dumps(e) + "\n" for e in evs))
+        core.CFG.data["routes_show"] = True
+        routes._ROUTE_CACHE.clear()
+        try:
+            lines, paths = routes.block(["widget speed benchmark"], [self.A])
+            self.assertTrue(lines and "PAST ROUTES" in lines[0])
+            self.assertEqual(paths, [os.path.normpath(self.B)])
+            # Already shown doc is excluded
+            lines2, paths2 = routes.block(["widget speed benchmark"], [self.A, self.B])
+            self.assertEqual((lines2, paths2), ([], []))
+        finally:
+            core.CFG.data.pop("routes_show", None)
+            routes._ROUTE_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

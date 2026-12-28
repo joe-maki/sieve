@@ -68,24 +68,42 @@ document you will rely on; skip the rest. The table says why.
 
 ## Wide cast: surveys and many-faceted questions
 
-Your wordings only reach the facets you thought of. A wide cast looks one level wider: a cheap subagent reads a
-one-line-per-folder map of everything indexed and picks the folders and facets; a second picks documents inside
-those folders; a third reads the best passages found so far and names bridge concepts, which sieve then searches.
-On 7 survey questions, find's top 30 held 19 of 40 known answer documents; a wide cast brought that to 28. It
-costs three small subagent calls and about a minute. Use it for surveys, inventories and "pull together" questions,
-and when `find` covers some facets but not others. Skip it for lookups.
+Your wordings only reach the facets you thought of. A wide cast looks one level wider using `scribe map`'s
+clean unit map and cross-project citation graph (falling back to folder threads when `map.json` isn't built):
 
-1. After your first `find`: `sieve wide "the user's question, verbatim" -w "wording 1" "wording 2" ...` (your
-   find wordings). It prints a run folder and a brief.
-2. Launch ONE subagent on the cheapest model available (e.g. haiku) with exactly the prompt it prints:
-   `Read RUN/brief-N-....md and follow it exactly.` Wait for it to finish.
-3. `sieve wide --next RUN`. Repeat steps 2–3 until it prints the result (three subagents in all).
-4. Treat the result like `find` output: open what bears on the question, check dates. Use the `sieve gaps` line
-   it prints (it adds the map and bridge wordings to yours) before answering.
+- **Default (2 steps, W2a):** step 1 reads a compact one-line-per-unit map and picks up to 12 units + grouped
+  probes; `sieve` expands those units with top-6 damped-PPR graph neighbors; step 2 reads the tagged shelf
+  (with lineage/staleness/record tags and `›` extracts) and picks documents. Measured on 15 surveys (83 known
+  opens): `W2a` beat 3-step `wide` on recall (`58/83` vs `55/83`) with 1 fewer subagent, 16% fewer tokens, and
+  `+11.6 pp` higher precision (`60.4%` vs `48.8%`).
+- **`--fast` (0 subagents):** deterministic `base30` + graph PPR neighbor docs + matching scribe record cites
+  + top semantic docs inside matched/PPR units when the local semantic sidecar is enabled (`50/83` GT, `87`
+  blind-judged useful docs beyond 30, zero LLM calls).
+- **`--deep` (3 steps):** adds the optional 3rd bridge-wordings pass over best passages.
+
+1. After your first `find`: `sieve wide "the user's question, verbatim" -w "wording 1" "wording 2" ...`
+   (or add `--fast` for zero-subagent expansion, or `--deep` for the 3-step bridge pass).
+2. For 2-step / 3-step runs, launch ONE subagent on a fast mid-tier model (e.g. `flash` or `Gemini Helium
+   (Medium)`; avoid ultra-small `flash_lite` on the shelf step — Claude `haiku` vs `sonnet` was not separately
+   benchmarked here) with: `Read RUN/brief-N-....md and follow it exactly.` Wait for it to finish.
+3. `sieve wide --next RUN`. Repeat steps 2–3 until it prints the result (2 subagents by default; 3 with `--deep`).
+4. Treat the result like `find` output: open what bears on the question, check dates. Run the `sieve gaps`
+   line it prints before answering.
 
 Don't read the map or the packets yourself; they are large and meant for the subagents. If a subagent didn't
-write its picks, `--next` says so: relaunch it once. If you can't launch subagents, skip the wide cast. A document
-the answer missed after a wide cast is logged like any other miss (below): `sieve miss` attaches the run.
+write its picks, `--next` says so: relaunch it once. If you can't launch subagents, use `sieve wide --fast`.
+A document the answer missed after a wide cast is logged like any other miss (below): `sieve miss` attaches
+the run.
+
+## Optional local semantic layer & past routes
+
+- **Semantic hybrid (decoupled, optional):** `sieve find` stays pure-stdlib lexical BM25 by default unless the
+  optional local sidecar is set up (`sieve semantic setup` installs `model2vec` + `minishlab/potion-retrieval-32M`
+  in a sidecar venv, ~12 MB fp16 doc vectors, CPU-only, ~9 s full build, <1 ms/query). Toggle with
+  `sieve semantic on|off`, inspect with `sieve semantic status`, or bypass once with `--no-semantic`.
+- **`PAST ROUTES` block:** when enough past finds exist in `routes.jsonl`, `sieve find` shows up to 5 docs
+  opened after similar past finds in a separate block (never merged into BM25 ranking). Disable with
+  `"routes_show": false` in config.
 
 ## Hard rules (all modes)
 
@@ -116,22 +134,33 @@ the answer missed after a wide cast is logged like any other miss (below): `siev
 
 ## Writing wordings (the biggest lever)
 
-Matching is by word, so a document that never uses your words won't be found. Give **3–6 wordings** in one call,
-**at least one per facet** from step 1; results are fused so documents several wordings agree on rise. Measured
-on one collection: adding five rewordings moved 18 of 48 targets into the top 15 and none out; most of the gain
-comes from rewording into the **documents' own vocabulary**. Write:
-1. the question in the technical terms such notes would use;
-2. synonyms and narrower terms for each key concept;
-3. the words a write-up of the answer would contain ("result", "decided", "gotcha", the measured quantity);
-4. a concrete guess at the thing itself: a tool, file type, metric, setting or error name;
-5. one broader wording.
-Keep the user's own wording as one of them; it's the sharpest when they remember the exact words. Several
-wordings that all describe the same facet are one wording, as far as breadth goes.
+Matching is by word, so a document that never uses your words won't be found. Give **3–6 lexical probes** in one
+call, **at least one per facet** from step 1; results are fused so documents several probes agree on rise.
+
+Prefer **grep-style grouped probes** (`(syn1|syn2*) (facet1|facet2*)`): spaces between groups mean `AND`, `|`
+inside a group means `OR`, `*` matches a prefix stem, and `"..."` matches an exact phrase. Keep each probe to
+**2 concept slots** (3 max) so it stays sharp without going empty (a grouped probe that hits 0 falls back to
+flat `OR` automatically):
+
+- `"(cache|redis|ttl) (evict*|invalida*|stale)"`
+- `"(runbook|playbook|sop|guide) (deploy*|release|rollback)"`
+- `"(latency|p99|slow*) (\"cold start\"|timeout|pool)"`
+
+Rules:
+1. **Expand surface forms, not question phrasing.** Put synonyms, acronyms, code/ID shapes, file types,
+   settings, error names, and compound variants (`"rate limit"|rate-limit|ratelimit|throttl*`) inside `|`.
+2. **Skip stopwords and conversational filler.** Do not paste the user's question verbatim unless they are
+   quoting a literal phrase, and avoid generic meta-words (`result`, `plan`, `status`, `things`) unless that
+   exact artifact is what you want.
+3. **Never write unanchored flat synonym bags.** A flat wording with only synonyms and no topic anchor sprays
+   across the whole index; pair topic variants with facet variants in a grouped probe.
+4. **Plain flat wordings still work** (unquoted English stopwords are stripped automatically) when a single
+   concept or exact phrase is enough.
 
 ## Quick lookup
 
 ```
-sieve find "user's words" "technical wording" "write-up wording" "concrete guess" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent]
+sieve find "(topic|syn*) (facet|term*)" "(other|syn*) (metric|doc*)" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent]
 sieve show FILE LINE        # the section a hit points at (or `sieve show FILE '#N'`, section N)
 sieve tree FILE             # outline: section numbers, lines, titles
 sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words, cited paths missing now

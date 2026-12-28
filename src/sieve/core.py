@@ -47,6 +47,8 @@ DEFAULTS = {
     # default export if it exists. find shows them as a RECORDED block and tags the results they cite.
     "records_graphs": None,
     "records_skip_owned": True,     # don't index the folders an export says its keeper owns (records, pages, review)
+    # optional scribe map.json (JSON Graph Format v2) for inline LINKED UNITS hints in find; None → default under user config
+    "map_graph": None,
     # optional caller-injected sensitive-term rules for `sieve scan` (tokens/patterns/allow; empty by default)
     "sensitive_terms": {},
 }
@@ -976,10 +978,12 @@ def rank(c, query, within="", since=None, all_terms=False, hydrate_top=50):
     return out, capped
 
 
-def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30):
+def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30, semantic=True):
     """Several wordings of one question, fused by reciprocal rank: score = sum of mult / (RRF_K + rank).
     A document several wordings agree on beats one that a single wording ranks high; data files are
     downweighted per wording unless that wording contains a data filename, snake_case field, or dotted key.
+    When the optional local semantic sidecar is enabled & built (and `all_terms` is False), fuses
+    `alpha * dense_rrf` over prose docs.
     Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
     """
     score, best, hit_by, capped = collections.Counter(), {}, collections.defaultdict(list), False
@@ -993,6 +997,25 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
             hit_by[path].append((qi, r))
             if path not in best or r < best[path][0]:
                 best[path] = (r, mt, n, did, ss, used_q)
+    # Optional decoupled local semantic RRF fusion (prose-only doc embeddings).
+    if semantic and not all_terms:
+        from . import semantic as SEM
+        if SEM.is_active():
+            alpha = SEM.config()["alpha"]
+            den = SEM.rank_queries(queries, within=within, since=since, k=RRF_K)
+            if den:
+                # Re-score lexical list by rank in RRF(k=RRF_K) plus alpha * dense rank RRF(k=RRF_K)
+                lex_top = [p for p, _ in score.most_common(400)]
+                fused = collections.Counter()
+                for r, p in enumerate(lex_top, 1):
+                    fused[p] += 1.0 / (RRF_K + r)
+                for r, (p, _ds) in enumerate(den[:400], 1):
+                    fused[p] += alpha / (RRF_K + r)
+                # Preserve lexical tail beyond top 400
+                for p, sc in score.items():
+                    if p not in fused:
+                        fused[p] = sc * 1e-6
+                score = fused
     ordered = score.most_common()
     limit = len(ordered) if hydrate_top is None else max(0, int(hydrate_top))
     lex_to_hyd = [
@@ -1001,10 +1024,27 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     ]
     hyd = hydrate_doc_sections(c, lex_to_hyd) if lex_to_hyd else {}
     out = []
-    for p, sc in ordered:
-        _, mt, n, _, ss, _ = best[p]
-        secs = hyd[p] if p in hyd else [(crumb, title, line, "", 0) for _, crumb, title, line in ss]
-        out.append((p, mt, n, secs, sc, hit_by[p]))
+    for pos, (p, sc) in enumerate(ordered):
+        if p in best:
+            _, mt, n, _, ss, _ = best[p]
+            secs = hyd[p] if p in hyd else [(crumb, title, line, "", 0) for _, crumb, title, line in ss]
+            out.append((p, mt, n, secs, sc, hit_by[p]))
+        else:
+            # Semantic-only hit (no lexical section match): hydrate first section when inside hydrate_top
+            row = c.execute("select id, mtime from docs where path=?", (p,)).fetchone()
+            if not row:
+                continue
+            did, mt = row
+            if pos < limit:
+                srow = c.execute(
+                    "select s.crumb, s.title, s.line, substr(f.body, 1, 200) "
+                    "from secs s left join fts f on f.rowid=s.id where s.doc=? order by s.id limit 1",
+                    (did,),
+                ).fetchone()
+                secs = [(srow[0], srow[1], srow[2], " ".join((srow[3] or "").split())[:180], 1)] if srow else []
+            else:
+                secs = []
+            out.append((p, mt, 0, secs, sc, []))
     return out, capped
 
 

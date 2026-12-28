@@ -75,14 +75,33 @@ class WideCast(unittest.TestCase):
         self.assertIn("«", shelf_txt)
         self.assertIn("extracts are your evidence", (run / "brief-2-shelf.md").read_text())
 
-        # shelf picks -> passages; a model's prose around the JSON is tolerated
+        # Default (2-step standard) mode finishes directly after shelf picks!
         d_memo = next(d for d, p in idx.items() if p == self.memo)
         (run / "picks-2-shelf.json").write_text('Here you go: {"docs": ["%s", "d999"]}' % d_memo)
         out, text = quiet(wide.advance, self.c, str(run))
+        self.assertEqual(out["step"], "result")
+        got = [p for p, _ in out["returned"]]
+        self.assertIn(wide.tilde(self.memo), got)
+        self.assertIn("--deep", text)
+        self.assertIn("[", text)
+        self.assertIn("cited by", text)
+
+    def test_deep_three_step_run(self):
+        out, text = quiet(wide.start, self.c, "how fast and how heavy is the grader?", ["detector speed laptop"], True)
+        run = wide.runs_dir() / out["run"]
+        (run / "picks-1-map.json").write_text(json.dumps(
+            {"facets": ["speed", "memory"], "threads": [wide.tilde(os.path.join(self.root, "speed")),
+                                                        os.path.join(self.root, "memo")],
+             "wordings": ["grader memory peak"]}))
+        out, _ = quiet(wide.advance, self.c, str(run))
+        self.assertEqual(out["step"], "shelf")
+        idx = json.loads((run / "shelf.idx.json").read_text())
+        d_memo = next(d for d, p in idx.items() if p == self.memo)
+        (run / "picks-2-shelf.json").write_text('Here you go: {"docs": ["%s", "d999"]}' % d_memo)
+        out, _ = quiet(wide.advance, self.c, str(run))
         self.assertEqual(out["step"], "passages")
         self.assertIn("HB7", (run / "passages.txt").read_text())
 
-        # bridge wordings -> result: HB7 is found forward, memo is a shelf pick, neither twice
         (run / "picks-3-bridges.json").write_text(json.dumps({"bridges": ["the batch"], "wordings": ["HB7 batch"]}))
         out, text = quiet(wide.advance, self.c, str(run))
         self.assertEqual(out["step"], "result")
@@ -92,7 +111,59 @@ class WideCast(unittest.TestCase):
         self.assertEqual(len(got), len(set(got)))
         rec = json.loads((run / "result.json").read_text())
         self.assertEqual(rec["forward"][0], [wide.tilde(self.hb7), "HB7 batch"])
-        self.assertIn('"HB7 batch"', text)                        # bridge wordings join the gaps call
+        self.assertIn('"HB7 batch"', text)
+
+    def test_fast_zero_subagent_mode(self):
+        out, text = quiet(wide.fast, self.c, "how fast is the grader?", ["detector speed laptop"])
+        self.assertEqual(out["step"], "fast")
+        self.assertIn("Wide cast (--fast, 0 subagents", text)
+        run = wide.runs_dir() / out["run"]
+        self.assertTrue((run / "result.json").exists())
+
+    def test_shelf_lead_and_recency_sort_and_best_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.realpath(td)
+            r = os.path.join(t, "work")
+            # Create unmatched docs in a thread; REPORT.md should sort ahead of misc_old.md & misc_new.md
+            old_misc = write(r, "big/misc_old.md", "# Old Misc\nUnrelated alpha filler.\n")
+            new_misc = write(r, "big/misc_new.md", "# New Misc\nUnrelated beta filler.\n")
+            rep = write(r, "big/REPORT.md", "# Report\nSummary overview without query words.\n")
+            os.utime(old_misc, (1000, 1000))
+            os.utime(rep, (2000, 2000))
+            os.utime(new_misc, (3000, 3000))
+            # Multi-section doc where wording 2 has a much better BM25 match than wording 1
+            multi = write(r, "big/multi.md",
+                          "# Intro\nMentions commonword once.\n\n"
+                          "## Rare Target\nRareterm rareterm rareterm exact hit.\n")
+            cfgp = os.path.join(t, "config.json")
+            Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite"), "usage_log": False}))
+            old_cfg, old_home = core.CFG, core.HOME
+            core.HOME = t
+            core.reload(cfgp)
+            try:
+                c, _ = core.connect()
+                try:
+                    core.build(c, verbose=False)
+                    core.load_docs(c)
+                    sec = wide._best_section(c, multi, ["commonword", "rareterm"])
+                    self.assertIsNotNone(sec)
+                    self.assertEqual(sec[1], "Rare Target")
+
+                    out, _ = quiet(wide.start, c, "check big", ["commonword"])
+                    run = wide.runs_dir() / out["run"]
+                    (run / "picks-1-map.json").write_text(json.dumps(
+                        {"facets": ["x"], "threads": [wide.tilde(os.path.join(r, "big"))], "wordings": []}))
+                    quiet(wide.advance, c, str(run))
+                    shelf_lines = [ln for ln in (run / "shelf.txt").read_text().splitlines() if ln.startswith("d")]
+                    paths = [ln.split(" | ")[1] for ln in shelf_lines]
+                    self.assertEqual(paths[0], "multi.md")
+                    self.assertEqual(paths[1], "REPORT.md")
+                    self.assertEqual(paths[2], "misc_new.md")
+                    self.assertEqual(paths[3], "misc_old.md")
+                finally:
+                    c.close()
+            finally:
+                core.CFG, core.HOME = old_cfg, old_home
 
     def test_bad_run(self):
         with self.assertRaises(SystemExit):

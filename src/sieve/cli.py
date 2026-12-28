@@ -88,7 +88,8 @@ def worktree_notes(path, mt, wt_newer, wt_copy):
 
 
 def cmd_find(c, a):
-    ranked, capped = core.rank_many(c, a.queries, a.within, a.since, a.all_terms)
+    use_sem = not getattr(a, "no_semantic", False)
+    ranked, capped = core.rank_many(c, a.queries, a.within, a.since, a.all_terms, semantic=use_sem)
     multi = len(a.queries) > 1
     pool = ranked[:200]
     act = {}                                          # path -> (thread folder, newest mtime) or None
@@ -155,6 +156,20 @@ def cmd_find(c, a):
           f"{min(a.n, len(ranked))} shown. Next best (to rank 200), by area; narrow with --in:")
     for g, k in rest.most_common(25):
         print(f"   {k:4d}  {g}")
+    from . import map_hint as MH
+    try:
+        lblock, lunits = MH.hint([r[0] for r in pool[:max(a.n, 15)]])
+    except Exception:
+        lblock, lunits = [], []
+    if lblock:
+        print("\n" + "\n".join(lblock))
+    from . import routes as RT
+    try:
+        rt_block, rt_paths = RT.block(a.queries, shown)
+    except Exception:
+        rt_block, rt_paths = [], []
+    if rt_block:
+        print("\n" + "\n".join(rt_block))
     # next steps: only the ones this result calls for, plus the coverage check before answering
     print("\nNext steps for this result:")
     for p, k in sorted(hubs, key=lambda x: -x[1])[:2]:
@@ -170,7 +185,9 @@ def cmd_find(c, a):
     # this find put in front of the agent, in the block and in hit tags
     return {"results": len(ranked), "hints": {"hub": len(hubs), "stale": len(stale), "recorded": len(block_ids),
                                               "recorded_ids": block_ids,
-                                              "tagged_ids": list(dict.fromkeys(tag_ids))},
+                                              "tagged_ids": list(dict.fromkeys(tag_ids)),
+                                              "linked_units": len(lunits),
+                                              "routes_shown": len(rt_paths)},
             "returned": returned}
 
 
@@ -458,6 +475,12 @@ def cmd_doctor():
         except (OSError, ValueError):
             pass
 
+    try:
+        from . import semantic as SEM
+        SEM.status(show=lambda s: print("  " + s))
+    except Exception:
+        pass
+
     # Miss backlog.
     try:
         from . import misses as MS
@@ -573,6 +596,7 @@ def main(argv=None):
     f.add_argument("--in", dest="within", default=""); f.add_argument("--all-terms", action="store_true")
     f.add_argument("--since")
     f.add_argument("--recent", action="store_true", help="the 50 most relevant, newest first")
+    f.add_argument("--no-semantic", action="store_true", help="skip the optional local semantic sidecar")
     stl = sp.add_parser("stale", help="is this document still true on disk? claims beside folders and newer docs")
     stl.add_argument("file")
     g = sp.add_parser("gaps", help="matching sections the agent never read, and what summaries don't carry")
@@ -584,16 +608,23 @@ def main(argv=None):
     g.add_argument("--in", dest="within", default=""); g.add_argument("--since")
     g.add_argument("--json", help="also write the result as JSON to this file")
     g.add_argument("--data", action="store_true", help="include data files (JSON, YAML, text records)")
-    wd = sp.add_parser("wide", help="one level wider for surveys: thread map → shelf → bridge wordings "
-                       "(a cheap subagent makes each choice)")
+    wd = sp.add_parser("wide", help="one level wider for surveys: 2-step scribe map → shelf (or --fast 0-subagent, "
+                       "--deep 3-step with bridge wordings)")
     wd.add_argument("question", nargs="?", help="the user's question, verbatim")
     wd.add_argument("-w", "--wordings", nargs="+", default=[], help="your find wordings")
     wd.add_argument("--next", dest="run", metavar="RUN", help="advance a run after its subagent has finished")
+    wd.add_argument("--fast", action="store_true", help="zero-subagent wide cast (graph PPR + records + semantic units)")
+    wd.add_argument("--deep", action="store_true", help="include the optional 3rd bridge-wordings step")
     li = sp.add_parser("lineage", help="where a document sits relative to its evidence"); li.add_argument("file")
     t = sp.add_parser("tree", help="section outline with line numbers"); t.add_argument("file")
     s = sp.add_parser("show", help="the section holding a line, or section #N")
     s.add_argument("file"); s.add_argument("where", help="a line number, or #N for the N-th section (see tree)")
     b = sp.add_parser("build", help="update the index"); b.add_argument("--full", action="store_true")
+    sem = sp.add_parser("semantic", help="optional local semantic sidecar (potion-retrieval-32M via model2vec)")
+    sem.add_argument("action", choices=["setup", "build", "status", "on", "off"])
+    sem.add_argument("--model", help="model id or local path (default: minishlab/potion-retrieval-32M)")
+    sem.add_argument("--venv", help="venv path for model2vec + numpy")
+    sem.add_argument("--full", action="store_true", help="build: re-encode all prose docs")
     sp.add_parser("stats", help="indexed documents by area")
     sp.add_parser("doctor", help="check the install and live state")
     sc = sp.add_parser("scan", help="scan paths or staged git diff for caller-configured sensitive terms")
@@ -632,6 +663,18 @@ def main(argv=None):
         return cmd_install_skill(a)
     if a.cmd == "doctor":
         return cmd_doctor()
+    if a.cmd == "semantic":
+        from . import semantic as SEM
+        if a.action == "status":
+            return SEM.status()
+        if a.action == "on":
+            return SEM.set_enabled(True)
+        if a.action == "off":
+            return SEM.set_enabled(False)
+        if a.action == "setup":
+            return SEM.setup(model=a.model, venv=a.venv)
+        c, _ = core.connect()
+        return SEM.build(c, full=a.full)
     if a.cmd == "scan":
         return cmd_scan(a)
     if a.cmd == "usage":
@@ -705,6 +748,18 @@ def _dispatch(a):
         return cmd_add_root(a)
     if a.cmd == "doctor":
         return cmd_doctor()
+    if a.cmd == "semantic":
+        from . import semantic as SEM
+        if a.action == "status":
+            return SEM.status()
+        if a.action == "on":
+            return SEM.set_enabled(True)
+        if a.action == "off":
+            return SEM.set_enabled(False)
+        if a.action == "setup":
+            return SEM.setup(model=a.model, venv=a.venv)
+        c, _ = core.connect()
+        return SEM.build(c, full=a.full)
     if a.cmd in ("tree", "show"):
         fp = Path(a.file).expanduser()
         secs = doc_sections(str(fp), fp.read_text(errors="replace"))
@@ -718,7 +773,14 @@ def _dispatch(a):
     if a.cmd == "build":
         if not writable:
             raise SystemExit(f"sieve: the index at {core.CFG.index} is not writable from here.")
-        return core.build(c, a.full)
+        rc = core.build(c, a.full)
+        try:
+            from . import semantic as SEM
+            if SEM.config()["enabled"] and (SEM.sidecar_paths()[0].is_file() or SEM._inproc_ok() or SEM._venv_python()):
+                SEM.build(c, full=a.full)
+        except Exception as e:
+            print(f"semantic: skipped update ({e})")
+        return rc
     if a.cmd == "stats":
         cnt = collections.Counter(core.group(p) for (p,) in c.execute("select path from docs"))
         print(sum(cnt.values()), "docs")
@@ -733,9 +795,12 @@ def _dispatch(a):
         from . import wide
         if a.run:
             out = wide.advance(c, a.run)
+        elif a.fast and a.question and a.wordings:
+            a.queries = a.wordings
+            out = wide.fast(c, a.question, a.wordings)
         elif a.question and a.wordings:
             a.queries = a.wordings                      # logged like find's wordings
-            out = wide.start(c, a.question, a.wordings)
+            out = wide.start(c, a.question, a.wordings, deep=a.deep)
         else:
             raise SystemExit('sieve wide: give the question and your wordings (sieve wide "QUESTION" -w "w1" "w2" ...), '
                              "or --next RUN")

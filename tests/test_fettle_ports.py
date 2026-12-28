@@ -46,7 +46,7 @@ class WideQuoteCheckTests(unittest.TestCase):
                 try:
                     core.build(c, verbose=False)
                     with contextlib.redirect_stdout(io.StringIO()):
-                        st = wide.start(c, "throughput and retries", ["batching throughput"])
+                        st = wide.start(c, "throughput and retries", ["batching throughput"], deep=True)
                     run = wide.runs_dir() / st["run"]
                     (run / "picks-1-map.json").write_text(
                         json.dumps({"facets": ["speed"], "threads": [wide.tilde(os.path.join(r, "alpha"))], "wordings": ["batching throughput"]})
