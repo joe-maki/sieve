@@ -6,14 +6,18 @@
   and JSON, with JSON flattened to `a.b.c: value` lines so names and numbers are searchable; long text in 80-line
   blocks. SQLite FTS5 ranks sections with BM25 and English stemming, and a document ranks by its best section.
   Sections are numbered (`#1`, `#2`, ...) as well as given a line, because minified HTML and one-line JSON put many
-  sections on one line: `sieve show FILE '#N'` always finds the right one.
+  sections on one line: `sieve show FILE '#N'` always finds the right one. With `office_pdf: true`, `.docx`/`.xlsx`/
+  `.pptx` (pure stdlib, incl. embedded charts/SmartArt/xlsx) and `.pdf` (optional `pymupdf` or `pypdf`) are also
+  split into sections and read by `tree`/`show`; `csv_max_bytes` opts in small `.csv`/`.tsv` files with repeating
+  headers.
 - **Several wordings.** Matching is by word, so meaning comes from probing several facets in the documents'
   vocabulary. Wordings support grep-style grouped syntax — `(syn1|syn2*) (facet1|facet2*)`, where spaces
   between groups mean `AND`, `|` means `OR`, `*` matches a prefix stem, and `"..."` matches an exact phrase —
   falling back to flat `OR` when a grouped `AND` returns 0 hits. Plain ungrouped wordings strip unquoted
   English stopwords and bare 1-character alphanumeric tokens before matching. Results are fused by reciprocal
   rank (score = sum of mult/(20 + rank)), with `mult = 0.4` for data files (JSON/YAML/TOML/text) unless a
-  wording names a data extension, `snake_case` field, or dotted key.
+  wording names a data extension, `snake_case` field, or dotted key. Identical copies (by SHA) are deduplicated,
+  preferring active paths over `/archive/`, `/old/`, or `/deprecated/`.
 - **Lineage.** References in a document (markdown links, backticked paths, bare paths and file names) count only
   when they resolve to a file that exists, relative to the document's folder or a folder above it up to its root.
   A bare name never jumps to another root, and nothing outside your home folder counts. From those links and the
@@ -56,6 +60,13 @@
 
   Each run is kept in a folder under `~/.cache/sieve/wide/` (question, packets, briefs, picks, result) and can be
   replayed.
+- **Auto-discovery (`discover`).** Off by default. When enabled, `sieve build` (throttled) and `sieve discover`
+  scan configured parent directories using marker/glob/git rules and either append new projects to `roots`
+  (`"mode": "auto"`) or record them in `discover.json` (`"mode": "suggest"`). Removing an auto-added root is
+  respected until `sieve discover unignore PATH` or `--recheck`.
+- **Sensitive-term scanning (`scan`).** `sieve scan` checks files or staged git diffs (`--staged`) against
+  caller-configured `sensitive_terms` (`tokens`, `patterns`, `allow`) or `--terms-file` / `--term` / `--pattern`
+  flags.
 - **Misses.** `sieve miss` records a document an answer should have used, with what sieve can work out itself: the
   session's find wordings and wide runs (from the usage log), whether the document was among what they showed, and
   its rank now for those wordings. "not shown this session; rank 140 now" means the wordings ranked it below what was

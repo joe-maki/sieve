@@ -49,8 +49,8 @@
 | `stale_demote` | multiplier applied per wording in `rank_many()` when YAML frontmatter `status:` is `deprecated`, `superseded`, `obsolete`, `retired`, or `archived` (default `0.55`) |
 | `rare_id_max_docs` | boost exact rare structured IDs (e.g. `OPP-2026-61421`, `INV-2024-100883`) bypassing `DATA_DEMOTE` when they match at most this many docs (default `10`; `0` disables) |
 | `skipped_hints` | default `true`: show unindexed-file filename hints in `find` when matching `.pdf`/`.docx`/`.xlsx`/`.pptx`/`.csv` files sit skipped |
-| `semantic` | optional local doc-level embeddings sidecar (`potion-retrieval-32M` via `model2vec`, CPU-only, isolated venv). Managed via `sieve semantic setup\|build\|status\|on\|off` |
-| `visual` | optional two-speed local visual extraction sidecar: `{"enabled": false, "model": "ibm-granite/granite-docling-258M-mlx", "escalate": "auto", "escalate_model": "mlx-community/Qwen3-VL-2B-Instruct-4bit", "backend": "auto", "cmd": [], "escalate_cmd": [], "dpi": 200, "max_side": 1024}`. Escalates automatically on empty/diagram outputs, repetition loops, empty table cells (rubrics/Harvey balls), missed footnote cues, or sparse bespoke vectors. Managed via `sieve visual setup\|build\|status\|on\|off` |
+| `semantic` | optional local doc-level embeddings sidecar: `{"enabled": true, "model": "minishlab/potion-retrieval-32M", "alpha": 0.35, "venv": ""}` (CPU-only `model2vec`, isolated venv; enabled by default under user config once built, off under test configs). Managed via `sieve semantic setup\|build\|status\|on\|off` |
+| `visual` | optional two-speed local visual extraction sidecar: `{"enabled": false, "model": "ibm-granite/granite-docling-258M-mlx", "escalate": "auto", "escalate_model": "mlx-community/Qwen3-VL-2B-Instruct-4bit", "backend": "auto", "cmd": [], "escalate_cmd": [], "venv": "~/.cache/sieve/visual-venv", "dpi": 200, "max_side": 1024, "max_regions_per_pdf": 50}`. Escalates automatically on empty/diagram outputs, repetition loops, empty table cells (rubrics/Harvey balls), missed footnote cues, or sparse bespoke vectors. Managed via `sieve visual setup\|build\|status\|on\|off` |
 | `discover` | optional rule-based auto-discovery of new projects (`enabled: false` by default). See [Project auto-discovery](#project-auto-discovery-discover) below |
 | `sensitive_terms` | optional caller-configured `{tokens, patterns, allow}` rules for `sieve scan` (default `{}`) |
 
@@ -65,9 +65,12 @@ is respected: it is not re-added unless you run `sieve discover unignore PATH` o
 "discover": {
   "enabled": true,
   "mode": "auto",
+  "state": null,
   "interval_seconds": 60,
   "dirs": ["~/projects"],
   "depth": 1,
+  "min_depth": 1,
+  "descend_into_projects": false,
   "markers": [".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "README.md"],
   "require_all_markers": [],
   "dated_dir": false,

@@ -8,7 +8,7 @@
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
   sieve routes learn [--full] [--hook] | stats | eval [--json FILE] | misses [--days N]
-                                       what each find led to, from Claude Code transcripts (capture only)
+                                       what each find led to, from Claude Code and Antigravity transcripts
   sieve miss "QUESTION" --doc PATH[:LINE] [--why TEXT] [--cause CAUSE]  /  sieve miss --list
                                        log a document an answer missed (sieve fills in the session's finds)
   sieve carto ...                      moved to scribe (2026-12-14): `scribe map ...`
@@ -18,7 +18,8 @@
                                        --deep 3-step with bridge wordings); cheap subagents make each choice
   sieve semantic setup|build|status|on|off     optional local semantic sidecar (potion-retrieval-32M via model2vec)
   sieve visual setup|build|status|on|off       optional two-speed local PDF visual extraction sidecar
-  sieve scan [PATHS...] [--staged] [--json]    scan paths or staged diff for caller-configured sensitive terms
+  sieve scan [PATHS...] [--terms-file F] [--term T] [--pattern RE] [--allow W] [--staged]
+                                       scan paths or staged diff for caller-configured sensitive terms
   sieve tree FILE / sieve show FILE LINE|#N      outline with section numbers / one section
   sieve build [--full] / sieve stats / sieve doctor
   sieve install-skill [--project DIR] [--no-claude-md]  the skill (default ~/.claude/skills/sieve) + CLAUDE.md block

@@ -86,11 +86,15 @@ about sieve against no sieve.
 
 - **Embeddings.** A dense index found fewer answer documents than keyword search (16 vs 20 of 48 in the top 30)
   and none that keyword search missed; its top results filled with JSON data files. Embeddings help when the words
-  differ, but the misses here came from parts of a question nobody searched for, which no ranking can find.
+  differ, but the misses here came from parts of a question nobody searched for, which no ranking can find. *(Update:
+  `sieve` now offers an opt-in, decoupled prose-only local sidecar — `minishlab/potion-retrieval-32M` via `model2vec`,
+  fused with `alpha = 0.35`, `sieve semantic setup` — which avoids JSON flooding while leaving core `sieve`
+  pure-stdlib lexical BM25.)*
 - **A checklist of ways to read the question** before searching found nothing extra, and nearly doubled the
   documents handed over.
 - **Reusing past searches** (showing documents that earlier, similar searches led to) caught 0 of 48 targets in an
-  offline test. sieve records them (see [routes.md](routes.md)) but doesn't use them yet.
+  offline test. `sieve` records them (see [routes.md](routes.md)) and can now surface them in a separate
+  `PAST ROUTES` block (never merged into BM25 ranking; toggle via `routes_show`).
 
 ## Related work in other projects (`sieve carto related`, now `scribe related`)
 

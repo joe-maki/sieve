@@ -48,14 +48,16 @@ can't find `sieve`, use the full path `command -v sieve` prints.
 ```json
 {
   "routes": true,
+  "routes_show": true,
   "routes_store": null,
   "routes_transcripts": null,
   "routes_exclude": {"projects": ["*scratch*"], "sessions": [], "text_re": "my-eval-folder|answers\\.json"}
 }
 ```
 
-`routes_store` moves `routes.jsonl` (the cursor file sits beside it). `routes_transcripts` takes globs (default:
-Claude Code's main and subagent transcripts). `routes_exclude` leaves out projects (globs on Claude Code's project
-folder names) and sessions; `text_re` drops a whole session when it matches a user message or a tool call's input,
-for example to keep sessions that saw evaluation answers out of the evidence. Routes are off when
+`routes_show` (default `true` under user config) prints the separate `PAST ROUTES` block in `find`. `routes_store`
+moves `routes.jsonl` (the cursor file sits beside it). `routes_transcripts` takes globs (default: Claude Code's
+main/subagent transcripts and Antigravity transcripts). `routes_exclude` leaves out projects (globs on Claude Code's
+project folder names) and sessions; `text_re` drops a whole session when it matches a user message or a tool call's
+input, for example to keep sessions that saw evaluation answers out of the evidence. Routes are off when
 `usage_log_queries` is false.

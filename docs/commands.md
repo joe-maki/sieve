@@ -17,14 +17,15 @@ sieve find "(topic|syn*) (facet|term*)" ["another probe" ...]   ranked documents
 sieve lineage FILE        what it cites (docs, data, code, folders), what cites it, data beside it,
                           citation path to data, status words, and paths it cites that are missing now
 sieve stale FILE          is it still true on disk? its count and status claims beside the folders it cites,
-                          newer documents in its folder and elsewhere on its topic, newer documents citing it,
-                          and paths it cites that are missing now
+                          frontmatter status / review-overdue and PDF visual badges, newer documents in its folder
+                          and elsewhere on its topic, newer documents citing it, and paths it cites missing now
 sieve gaps "w1" "w2" ... --transcript auto
      -n 25  --pool 60  --seen PATH[:A-B] ...  --in PATH_PART  --since YYYY-MM-DD  --data  --json FILE
                           matching sections the agent never read (from what its tool calls returned),
                           documents it opened but mostly skipped, and sections whose numbers no summary
-                          carries or carries differently. `auto` = the session's or subagent's transcript
-                          that records this very call as running; if none does, nothing counts as read
+                          carries or carries differently. `auto` checks Claude Code and Antigravity transcripts
+                          (including MCP calls) for the one recording this very call as running; if none does,
+                          nothing counts as read
 sieve wide "QUESTION" -w "w1" "w2" ... [--fast | --deep]   then   sieve wide --next RUN   (after each subagent)
                           one level wider for surveys: defaults to 2 steps (scribe map + graph PPR → shelf of
                           documents in picked threads), each choice made by a cheap subagent. --deep adds the
@@ -37,11 +38,11 @@ sieve miss --list [--days N]
 sieve carto ...           moved to scribe (2026-12-14): `scribe map ...` and `scribe related ...`, where the
                           project map is joined with scribe's records. `find` shows those records itself
                           (a RECORDED block and hit tags; records.md)
-sieve show FILE LINE|#N   the section holding that line, or section N
-sieve tree FILE           outline with section numbers, lines and word counts
+sieve show FILE LINE|#N   the section holding that line, or section N (also reads .docx, .xlsx, .pptx, .pdf)
+sieve tree FILE           outline with section numbers, lines and word counts (also reads .docx, .xlsx, .pptx, .pdf)
 sieve usage [--days 14]   what the local usage log shows: calls, wordings per find, follow-ups per session
 sieve routes learn [--full] [--hook] | stats | eval [--json FILE] | misses [--days 14]
-                          what each find led to, learned from Claude Code transcripts (routes.md)
+                          what each find led to, learned from Claude Code and Antigravity transcripts (routes.md)
 sieve init FOLDER ... [--force] [--no-build]    write a config for these folders and build the index
 sieve add-root FOLDER     index one more folder
 sieve discover [run|list|status|baseline|ignore|unignore] [PATH ...] [--dry-run] [--apply] [--recheck] [--why T] [--json]
@@ -51,10 +52,11 @@ sieve semantic setup|build|status|on|off [--model ID] [--venv DIR] [--full]
                           optional local semantic sidecar (`potion-retrieval-32M` via `model2vec`, CPU-only)
 sieve visual setup|build|status|on|off [--model ID] [--escalate-model ID] [--no-escalate] [--venv DIR] [--full] [--limit N] [--file SUBSTR]
                           optional two-speed local PDF visual extraction sidecar (derived text marked unverified)
-sieve scan [PATHS...] [--staged] [--json]
+sieve scan [PATHS...] [--terms-file FILE] [--term T] [--pattern RE] [--allow W] [--staged]
                           scan paths or staged git diff for caller-configured `sensitive_terms`
 sieve stats               indexed documents by area
-sieve doctor              check the install and live state (index, links, semantic, discover, miss backlog)
+sieve doctor              check Python/FTS5, config, roots, index integrity & links, semantic sidecar, discover,
+                          skill and miss backlog
 sieve install-skill [--project DIR] [--no-claude-md]   install the skill into ~/.claude/skills (or
                           DIR/.claude/skills) and its when-to-load block into the matching .claude/CLAUDE.md
 ```

@@ -5,9 +5,10 @@ Antigravity, Codex CLI, Cursor, or any shell.**
 
 ## What it is
 
-- **A search index** (the `sieve` command) over the folders you choose: markdown, HTML, YAML, TOML, JSON and text.
-  A search returns ranked sections, and each result is tagged with where its document sits: beside the data it
-  describes, or summarising other documents.
+- **A search index** (the `sieve` command) over the folders you choose: markdown, HTML, YAML, TOML, JSON and text
+  (plus opt-in `.docx`/`.xlsx`/`.pptx`, `.pdf`, and small `.csv`/`.tsv`). Supports grouped grep-style probes,
+  frontmatter staleness/review flags, opt-in doc-ID links, rare structured-ID boosts, inline `LINKED UNITS` and
+  `PAST ROUTES`, optional local sidecars (`sieve semantic`, `sieve visual`), `sieve discover`, and `sieve scan`.
 - **Records beside the results**: when a record keeper (scribe, a separate tool) exports
   its record graph, `find` shows the checked records on the question first (a RECORDED block) and tags each result
   that records cite with their live state. The project map that used to live here (`sieve carto`) moved into
@@ -33,16 +34,21 @@ document is the record or a retelling of it.
 
 ## Install
 
-Needs Python 3.9+ whose `sqlite3` includes FTS5 (python.org, Homebrew, uv and the macOS system Python do).
+Needs Python 3.9+ whose `sqlite3` includes FTS5 (python.org, Homebrew, uv and the macOS system Python do). Core
+`sieve` has zero third-party dependencies.
 
 ```sh
 pipx install git+https://github.com/joe-maki/sieve      # or: uv tool install git+https://github.com/joe-maki/sieve
 sieve init ~/projects ~/notes                            # the folders to index; builds the index (a minute or so)
 sieve install-skill                                      # the Claude Code skill, plus a block in ~/.claude/CLAUDE.md
                                                          # saying when to load it
-sieve doctor                                             # checks Python, FTS5, config, roots, index and skill
+sieve doctor                                             # checks Python, FTS5, config, roots, index, sidecars and skill
 sieve discover [status|list|baseline|ignore|unignore]    # optional rule-based auto-discovery of new projects
+sieve scan [PATHS...] [--staged]                         # scan paths or staged diff for configured sensitive terms
 ```
+
+Optional opt-in tiers (`sieve-docs[pdf-lite]`, `sieve-docs[pdf]`, `sieve-docs[semantic]`, `sieve semantic setup`,
+`sieve visual setup`): see the tier table in [docs/install.md](docs/install.md#optional-tiers-zero-core-dependency-bloat).
 
 Then ask Claude Code things like *"what do we know about the flaky tests?"*, *"did we already try caching the
 embeddings?"*, *"who else uses the shared parser?"* or *"is the summary in PLAN.md still true?"*. If `sieve` isn't
@@ -51,11 +57,17 @@ found, or you want the optional session hooks, see [docs/install.md](docs/instal
 ## How it works
 
 1. **Index.** Each document is split into sections (markdown and HTML headings, top-level keys in YAML, TOML and
-   JSON) and stored in a local SQLite full-text index. A folder full of one kind of file (batch output, say) is
-   treated as a dataset: counted as data, not searched.
-2. **Search.** `sieve find` takes several wordings of one question and fuses their rankings, so the documents
-   several wordings agree on rise. Matching is by word, so the wordings carry the meaning; the skill has the agent
-   write them in the vocabulary documents tend to use.
+   JSON) and stored in a local SQLite full-text index. Leading YAML frontmatter is parsed for status, document
+   date, review date, and doc ID (opt-in `id_links`). A folder full of one kind of file (batch output, say) is
+   treated as a dataset: counted as data, not searched. Opt-in `office_pdf: true` adds `.docx`/`.xlsx`/`.pptx`
+   (pure stdlib, incl. embedded charts/SmartArt/xlsx) and `.pdf` (with per-page visual-region tracking and the
+   optional two-speed `sieve visual` sidecar); `csv_max_bytes` opts in small `.csv`/`.tsv` files; `skipped_hints`
+   flags matching unindexed binary/CSV files.
+2. **Search.** `sieve find` takes grouped grep-style probes (`(syn1|syn2*) (facet1|facet2*)`) or plain wordings
+   (stopwords stripped), deduplicates identical archive copies, downweights data files for prose probes while
+   boosting exact rare structured IDs, and fuses rankings by reciprocal rank (`RRF_K = 20`). When configured, it
+   also fuses the decoupled local semantic sidecar (`sieve semantic`) and appends separate `LINKED UNITS` and
+   `PAST ROUTES` blocks.
 3. **Lineage.** sieve resolves the links in every document to files on disk. From them it tells whether a
    document sits beside its data or summarises other documents, how many citation steps it is from data, who cites
    it, and whether another document calls it superseded. `lineage` and `stale` set a document's claims against the
@@ -90,8 +102,10 @@ What each file holds and how to delete it: [docs/configuration.md](docs/configur
 
 ## What it promises
 
-- **Local and private.** No network (an audit hook blocks sockets), no model, no API key, Python's standard
-  library only. The subagents a wide cast uses are run by your agent, under your Claude Code settings.
+- **Local and private.** Core `sieve` uses Python's standard library only, makes no network calls (an audit hook
+  blocks sockets), and calls no model or API key. Optional tiers (`pdf-lite`, `pdf`, `semantic`, `visual`) stay
+  off unless enabled and live decoupled in optional extras or isolated sidecar venvs; once set up, they run
+  locally. The subagents a multi-step wide cast uses are run by your agent, under your harness settings.
 - **Hands off your documents.** It reads what it indexes and never changes it.
 - **Checkable answers.** Every result points at a file and a line, so any claim can be checked at its source.
 - **Honest signals.** Lineage tags, dates and status flags say where a document sits and how fresh it is, never
