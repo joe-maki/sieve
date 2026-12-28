@@ -2,6 +2,7 @@
 
   sieve init FOLDER [FOLDER ...]       write a config that indexes these folders, then build
   sieve add-root FOLDER                index one more folder
+  sieve discover [ACTION] [PATH ...]   watch configured dirs for new projects (run|list|status|baseline|ignore|unignore)
   sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms]
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
@@ -59,6 +60,83 @@ def cmd_add_root(a):
     cfg.data["roots"] = cfg.data["roots"] + [r]
     cfg.save()
     print(f"added {r} to {cfg.path}; run `sieve build` (or any `find`) to index it")
+
+
+def cmd_discover(a):
+    from . import discover as DISC
+    cfg = core.CFG
+    act = a.action or "run"
+    if act == "status":
+        st = DISC.status(cfg)
+        if a.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        print(f"discover: {'enabled' if st['enabled'] else 'disabled'} · mode: {st['mode']} · rules: {st['rules']}")
+        if st["dirs"]:
+            print("  dirs: " + ", ".join(core.short(d) for d in st["dirs"]))
+        if st["missing_dirs"]:
+            print("  ⚑ missing dirs: " + ", ".join(core.short(d) for d in st["missing_dirs"]))
+        print(f"  state: {core.short(st['state_path'])} (last scan: {st['last_scan'] or 'never'})")
+        print(f"  added: {st['added']} · ignored: {st['ignored']} · suggested: {st['suggested']}")
+        for p in st["suggested_paths"]:
+            print(f"    suggested: {core.short(p)}")
+        return 0
+    if act == "ignore":
+        if not a.paths:
+            print("error: discover ignore requires at least one path", file=sys.stderr)
+            return 2
+        done = DISC.ignore(cfg, a.paths, why=a.why)
+        if a.json:
+            print(json.dumps({"ignored": done}, indent=2))
+        else:
+            for p in done:
+                print(f"ignored: {core.short(p)} ({a.why})")
+        return 0
+    if act == "unignore":
+        if not a.paths:
+            print("error: discover unignore requires at least one path", file=sys.stderr)
+            return 2
+        done = DISC.unignore(cfg, a.paths)
+        if a.json:
+            print(json.dumps({"unignored": done}, indent=2))
+        else:
+            for p in done:
+                print(f"unignored: {core.short(p)}")
+        return 0
+    if act == "baseline":
+        res = DISC.baseline(cfg, dry_run=a.dry_run)
+        if a.json:
+            print(json.dumps(res, indent=2))
+        else:
+            verb = "would baseline" if a.dry_run else "baselined"
+            print(f"{verb} {len(res['baselined'])} project(s)")
+            for p in res["baselined"]:
+                print(f"  {core.short(p)}")
+        return 0
+    dry = a.dry_run or (act == "list")
+    res = DISC.sync(cfg, dry_run=dry, force_apply=a.apply, recheck=a.recheck)
+    if a.json:
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+    if not DISC.is_enabled(cfg) and not res["matches"]:
+        print(f"discover: disabled (set \"discover\": {{\"enabled\": true, \"dirs\": [...]}} in {cfg.path})")
+        return 0
+    if dry:
+        print(f"discover ({res['mode']}, dry-run): {len(res['matches'])} match(es)")
+        for m in res["matches"]:
+            print(f"  [{m['rule']}] {core.short(m['path'])} — {m['reason']}")
+        return 0
+    if res["added"]:
+        print(f"discover: added {len(res['added'])} root(s) to {cfg.path}")
+        for p in res["added"]:
+            print(f"  + {core.short(p)}")
+    elif res["suggested"]:
+        print(f"discover: {len(res['suggested'])} suggestion(s) recorded (run `sieve discover --apply` to add)")
+        for p in res["suggested"]:
+            print(f"  ? {core.short(p)}")
+    else:
+        print("discover: no new projects")
+    return 0
 
 
 HUB_MIN = 8            # cited by at least this many documents: worth a `sieve lineage`
@@ -545,6 +623,16 @@ def cmd_doctor():
     except Exception:
         pass
 
+    try:
+        from . import discover as DISC
+        if DISC.is_enabled(cfg):
+            st = DISC.status(cfg)
+            miss_note = f", ⚑ {len(st['missing_dirs'])} missing dir(s)" if st["missing_dirs"] else ""
+            print(f"  discover: on (mode={st['mode']}, {st['rules']} rule(s), "
+                  f"{st['added']} added, {st['ignored']} ignored, {st['suggested']} suggested{miss_note})")
+    except Exception:
+        pass
+
     # Miss backlog.
     try:
         from . import misses as MS
@@ -655,6 +743,15 @@ def main(argv=None):
     i.add_argument("folders", nargs="+"); i.add_argument("--force", action="store_true")
     i.add_argument("--no-build", action="store_true")
     r = sp.add_parser("add-root", help="index one more folder"); r.add_argument("folder")
+    dc = sp.add_parser("discover", help="auto-discover new projects under configured directories")
+    dc.add_argument("action", nargs="?", default="run",
+                    choices=["run", "list", "status", "baseline", "ignore", "unignore"])
+    dc.add_argument("paths", nargs="*", help="paths for ignore / unignore")
+    dc.add_argument("--dry-run", action="store_true", help="show what would change without writing")
+    dc.add_argument("--apply", action="store_true", help="apply matches even when mode is suggest")
+    dc.add_argument("--recheck", action="store_true", help="include previously ignored or removed projects")
+    dc.add_argument("--why", default="manual", help="reason recorded by ignore")
+    dc.add_argument("--json", action="store_true", help="print result as JSON")
     f = sp.add_parser("find", help="ranked documents for one or more wordings")
     f.add_argument("queries", nargs="+"); f.add_argument("-n", type=int, default=15)
     f.add_argument("--in", dest="within", default=""); f.add_argument("--all-terms", action="store_true")
@@ -835,6 +932,8 @@ def _dispatch(a):
         return cmd_init(a)
     if a.cmd == "add-root":
         return cmd_add_root(a)
+    if a.cmd == "discover":
+        return cmd_discover(a)
     if a.cmd == "doctor":
         return cmd_doctor()
     if a.cmd == "semantic":

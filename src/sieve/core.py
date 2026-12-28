@@ -65,6 +65,8 @@ DEFAULTS = {
     "records_skip_owned": True,     # don't index the folders an export says its keeper owns (records, pages, review)
     # optional scribe map.json (JSON Graph Format v2) for inline LINKED UNITS hints in find; None → default under user config
     "map_graph": None,
+    # optional rule-based auto-discovery of new projects (discover.py); off by default
+    "discover": {"enabled": False},
     # optional caller-injected sensitive-term rules for `sieve scan` (tokens/patterns/allow; empty by default)
     "sensitive_terms": {},
 }
@@ -101,9 +103,10 @@ GENERATED_MARK = "sieve:generated"
 
 def own_outputs():
     """(folders, files) sieve itself writes, wherever the config puts them: never indexed or graphed."""
-    from . import misses, routes, usage, wide
+    from . import discover, misses, routes, usage, wide
     rs = routes.store_path()
-    files = {str(CFG.index), str(usage.log_path()), str(misses.log_path()), str(rs), str(routes.cursor_path(rs))}
+    files = {str(CFG.index), str(usage.log_path()), str(misses.log_path()), str(rs), str(routes.cursor_path(rs)),
+             str(discover.state_path())}
     dirs = {str(wide.runs_dir())}
     if CFG.data.get("records_skip_owned", True):      # a record keeper's own folders (records.py): not documents
         from . import records
@@ -394,6 +397,16 @@ def build(c, full=False, verbose=True, wait=None):
     a time (a lock file beside the index), in one write transaction that reads the index's state inside it, so a
     reader sees the index before or after, never half-refreshed. Returns False, doing nothing, when another
     process holds the lock past `wait` seconds."""
+    from . import discover
+    if discover.is_enabled(CFG):
+        try:
+            dres = discover.sync(CFG, throttle=True)
+            if verbose and dres.get("added"):
+                print(f"[discover] added {len(dres['added'])} root(s): "
+                      + ", ".join(short(p) for p in dres["added"]), file=sys.stderr)
+        except (OSError, PermissionError, ValueError) as e:
+            if verbose:
+                print(f"[discover] skipped ({e})", file=sys.stderr)
     if not CFG.roots:
         raise SystemExit(f"sieve: no roots configured. Run `sieve init FOLDER ...` (config: {CFG.path}).")
     lock = _index_lock(wait)
