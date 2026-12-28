@@ -560,3 +560,192 @@ class Usage(unittest.TestCase):
             finally:
                 core.CFG.data.pop("usage_log", None)
                 core.CFG.data.pop("usage_log_queries", None)
+
+
+class LexicalQueries(unittest.TestCase):
+    """Grouped grep-style probes, stopword stripping, 0-hit fallback, safe parsing, and data demotion."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = os.path.realpath(cls.tmp.name)
+        cls.root = os.path.join(t, "work")
+        cls.prose = write(cls.root, "notes/caching.md",
+                          "# Caching notes\nRedis batching uses TTL eviction and stale invalidation.\n"
+                          "Measured latency per second during cold start.\n")
+        cls.other = write(cls.root, "notes/deploy.md",
+                          "# Deploy runbook\nCheck post-cutoff rollback checklist before release.\n")
+        cls.data = write(cls.root, "notes/metrics.json",
+                         json.dumps({"cache_hits": 42, "latency": 12, "redis": "ttl eviction stale"}))
+        cls.prose_tie = write(cls.root, "notes/summary.md",
+                              "# Summary\nRedis ttl eviction stale metrics.\n")
+        cfgp = os.path.join(t, "config.json")
+        Path(cfgp).write_text(json.dumps({"roots": [cls.root], "index": os.path.join(t, "i.sqlite")}))
+        cls._home = core.HOME
+        core.HOME = t
+        core.reload(cfgp)
+        cls.c, _ = core.connect()
+        core.build(cls.c, verbose=False)
+        core.load_docs(cls.c)
+
+    @classmethod
+    def tearDownClass(cls):
+        core.HOME = cls._home
+        cls.c.close()
+        cls.tmp.cleanup()
+
+    def test_parse_query_grouped_and_flat(self):
+        p, fb, gr = core.parse_query("(cache|redis*) (evict*|stale)")
+        self.assertEqual(p, '("cache" OR redis*) AND (evict* OR "stale")')
+        self.assertEqual(fb, '"cache" OR redis* OR evict* OR "stale"')
+        self.assertEqual(gr, ['("cache" OR redis*)', '(evict* OR "stale")'])
+
+        # Bare alternation shorthand
+        p, fb, gr = core.parse_query("redis|cache evict*|rollback")
+        self.assertEqual(p, '("redis" OR "cache") AND (evict* OR "rollback")')
+        self.assertEqual(len(gr), 2)
+
+        # Mixed standalone anchor + grouped synonym slot
+        p, fb, gr = core.parse_query("redis (evict*|invalidat*)")
+        self.assertEqual(p, '"redis" AND (evict* OR invalidat*)')
+
+        # Quoted phrase inside group
+        p, fb, gr = core.parse_query('("cold start"|timeout) (redis|pool)')
+        self.assertEqual(p, '("cold start" OR "timeout") AND ("redis" OR "pool")')
+
+        # Single parenthesized group without '|' stays flat
+        p, fb, gr = core.parse_query("foo (bar) baz")
+        self.assertEqual(gr, [])
+        self.assertIsNone(fb)
+        self.assertEqual(p, '"foo" OR "bar" OR "baz"')
+
+    def test_stopwords_and_quotes(self):
+        p, fb, gr = core.parse_query('how to check the "cold start" latency in a pool')
+        self.assertEqual(gr, [])
+        self.assertEqual(p, '"check" OR "cold start" OR "latency" OR "pool"')
+        # All-stopword query falls back to original tokens rather than returning empty
+        p, _, _ = core.parse_query("what is it")
+        self.assertTrue(p)
+
+    def test_grouped_rank_prefix_and_fallback(self):
+        ranked, _ = core.rank(self.c, "(redis|memcached) (batch*|evict*)")
+        self.assertIn(self.prose, [p for p, *_ in ranked])
+
+        # 0-hit AND falls back to flat OR and still returns matching docs
+        ranked_fb, _ = core.rank(self.c, "(redis|ttl) (nonexistent_xyz|no_such_term)")
+        self.assertIn(self.prose, [p for p, *_ in ranked_fb])
+
+    def test_malformed_queries_safe(self):
+        for q in ["foo (bar)", "(a|b", "()", "post-cutoff*", '""', "a*"]:
+            ranked, _ = core.rank(self.c, q)
+            self.assertIsInstance(ranked, list)
+        # Hyphenated prefix still finds post-cutoff
+        ranked, _ = core.rank(self.c, "post-cutoff*")
+        self.assertIn(self.other, [p for p, *_ in ranked])
+
+    def test_data_demotion_prose_vs_field_or_file(self):
+        self.assertFalse(core.wants_data(["(redis|cache) (ttl|stale)"]))
+        self.assertFalse(core.wants_data(["RU-123803 check"]))
+        self.assertTrue(core.wants_data(["metrics.json"]))
+        self.assertTrue(core.wants_data(["cache_hits"]))
+        self.assertTrue(core.wants_data(["server.port config"]))
+
+        prose_res, _ = core.rank_many(self.c, ["redis ttl eviction stale"])
+        prose_pos = {p: i for i, (p, *_) in enumerate(prose_res)}
+        self.assertLess(prose_pos[self.prose_tie], prose_pos[self.data])
+
+        field_res, _ = core.rank_many(self.c, ["redis ttl eviction stale", "cache_hits"])
+        field_pos = {p: i for i, (p, *_) in enumerate(field_res)}
+        self.assertIn(self.data, field_pos)
+        self.assertEqual(field_pos[self.data], 0)
+
+    def test_gaps_rank_sections_grouped(self):
+        from sieve import gaps
+        score, hits = gaps.rank_sections(self.c, ["(redis|memcached) (evict*|stale)"])
+        self.assertTrue(score)
+        self.assertTrue(hits)
+
+    def test_hydrate_top_and_per_wording_data_demotion(self):
+        # hydrate_top=0 skips snippets and section numbers cleanly without losing ranking
+        raw, _ = core.rank(self.c, "redis ttl eviction stale", hydrate_top=0)
+        self.assertTrue(raw)
+        self.assertEqual(raw[0][3][0][3], "")
+        self.assertEqual(raw[0][3][0][4], 0)
+        # hydrate_top=1 hydrates the top doc only
+        one, _ = core.rank(self.c, "redis ttl eviction stale", hydrate_top=1)
+        self.assertIn("«", one[0][3][0][3])
+        self.assertGreaterEqual(one[0][3][0][4], 1)
+
+        # Per-wording wants_data: one identifier wording only un-demotes itself, not sibling prose wordings
+        # Compare data doc's RRF score vs prose_tie under prose+field:
+        res_pf, _ = core.rank_many(self.c, ["redis ttl eviction stale", "cache_hits"])
+        scores = {p: sc for p, _, _, _, sc, _ in res_pf}
+        prose_only, _ = core.rank(self.c, "redis ttl eviction stale", hydrate_top=0)
+        data_rank_prose = [p for p, *_ in prose_only].index(self.data) + 1
+        # data matches cache_hits at rank 1 (1.0x) and prose wording demoted (0.4x)
+        self.assertAlmostEqual(
+            scores[self.data],
+            1.0 / (core.RRF_K + 1) + core.DATA_DEMOTE / (core.RRF_K + data_rank_prose),
+            places=6,
+        )
+
+    def test_archive_sha_dedup_prefers_active_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.realpath(td)
+            r = os.path.join(t, "work")
+            body = "# Identical\nUnique token zxqv_canonical_99 appears here.\n"
+            arch = write(r, "a_archive/archive/doc.md", body)
+            live = write(r, "z_live/doc.md", body)
+            cfgp = os.path.join(t, "config.json")
+            Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+            old_cfg, old_home = core.CFG, core.HOME
+            core.HOME = t
+            core.reload(cfgp)
+            try:
+                c, _ = core.connect()
+                try:
+                    core.build(c, verbose=False)
+                    ranked, _ = core.rank(c, "zxqv_canonical_99")
+                    paths = [p for p, *_ in ranked]
+                    self.assertEqual(paths, [live])
+                    self.assertNotIn(arch, paths)
+                finally:
+                    c.close()
+            finally:
+                core.CFG, core.HOME = old_cfg, old_home
+
+    def test_gaps_opened_threshold_and_per_doc_cap(self):
+        from sieve import gaps
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.realpath(td)
+            r = os.path.join(t, "work")
+            secs = [f"## Sec {i}\nSpecial token qmzv_gaptest line for section {i} with distinct text alpha_{i} beta_{i}."
+                    for i in range(1, 11)]
+            big = write(r, "big.md", "\n\n".join(secs))
+            other = write(r, "other.md", "## Other\nSpecial token qmzv_gaptest appears here too with unique prose.\n")
+            cfgp = os.path.join(t, "config.json")
+            Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+            old_cfg, old_home = core.CFG, core.HOME
+            core.HOME = t
+            core.reload(cfgp)
+            try:
+                c, _ = core.connect()
+                try:
+                    core.build(c, verbose=False)
+                    # Per-doc cap keeps other.md in top pool even though big.md has 10 matching sections
+                    res = gaps.gaps(c, ["qmzv_gaptest"], pool=8, max_per_doc=3)
+                    big_in_pool = sum(1 for s in res["sections"] if s["path"] == big)
+                    self.assertLessEqual(big_in_pool, 3)
+                    self.assertIn(other, [s["path"] for s in res["sections"]])
+
+                    # 9 of 10 sections read with 0 numbers in unread section -> must NOT flag mostly unread
+                    res_ok = gaps.gaps(c, ["qmzv_gaptest"], seen_ranges={big: [(1, 26)]}, pool=20)
+                    self.assertEqual([d["path"] for d in res_ok["opened_docs"]], [])
+
+                    # 2 of 10 sections read -> SHOULD flag mostly unread
+                    res_miss = gaps.gaps(c, ["qmzv_gaptest"], seen_ranges={big: [(1, 4)]}, pool=20)
+                    self.assertEqual([d["path"] for d in res_miss["opened_docs"]], [big])
+                finally:
+                    c.close()
+            finally:
+                core.CFG, core.HOME = old_cfg, old_home

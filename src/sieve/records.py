@@ -15,6 +15,7 @@ Config: `"records_graphs"`: paths of such exports (default: scribe's, `~/.cache/
 """
 import collections
 import json
+import math
 import os
 import re
 import sqlite3
@@ -22,6 +23,8 @@ import sqlite3
 from . import core
 
 DEFAULT = ["~/.cache/scribe/graph.json"]
+IDF_SHARE = 0.55
+MATCH_STOP = core.STOP | {"study", "find", "found", "results", "result", "report", "notes", "plan", "status", "check", "look"}
 _CACHE = {}
 
 
@@ -70,33 +73,64 @@ class Records:
             self._db = db
         return self._db
 
-    def match(self, wordings, share=0.6):
-        """{id: [rank under each wording]} for records holding most of a wording's terms: at least `share` of them
-        (all of a one- or two-term wording), ranked by the share held, then by BM25 over all the terms."""
+    def match(self, wordings, share=IDF_SHARE):
+        """{id: [rank under each wording]} for records covering at least `share` (default 0.55) of each wording's
+        IDF-weighted terms (or groups for grouped queries), ordered by IDF coverage then BM25."""
         out = {}
         db = self._fts()
+        n_recs = max(1, len(self.recs))
+
+        def _hits(fts_q):
+            try:
+                return {rid for (rid,) in db.execute("select rid from r where r match ?", (fts_q,))}
+            except sqlite3.Error:
+                return set()
+
+        max_iw = math.log(n_recs + 1) + 1.0
         for q in wordings:
-            words = list(dict.fromkeys(w.strip('"').replace('"', "") for w in re.findall(r'"[^"]+"|[\w\'-]+', q)))
-            words = [w for w in words if w]
-            if not words:
+            primary, fallback, groups = core.parse_query(q)
+            if not primary:
                 continue
-            held = collections.Counter()
-            for w in words:
-                try:
-                    held.update(rid for (rid,) in db.execute("select rid from r where r match ?", ('"%s"' % w,)))
-                except sqlite3.Error:
+            acc = collections.defaultdict(float)
+            total_w = 0.0
+            if groups:
+                for g_fts in groups:
+                    rids = _hits(g_fts)
+                    iw = math.log((n_recs + 1) / (len(rids) + 1)) + 1.0 if rids else max_iw
+                    total_w += iw
+                    for rid in rids:
+                        acc[rid] += iw
+                order_q = fallback or primary
+            else:
+                words = list(dict.fromkeys(
+                    t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+\*?', q) if t
+                ))
+                kept = [w for w in words
+                        if w.lower() not in MATCH_STOP and len(w) >= 2]
+                terms = list(dict.fromkeys(
+                    ft for ft in (core._fts_term(w) for w in (kept or words)) if ft
+                ))
+                if not terms:
                     continue
-            need = len(words) if len(words) <= 2 else max(2, -(-int(share * 100 * len(words)) // 100))
-            keep = {rid: k for rid, k in held.items() if k >= need}
+                for ft in terms:
+                    rids = _hits(ft)
+                    iw = math.log((n_recs + 1) / (len(rids) + 1)) + 1.0 if rids else max_iw
+                    total_w += iw
+                    for rid in rids:
+                        acc[rid] += iw
+                order_q = " OR ".join(terms)
+            if total_w <= 0:
+                continue
+            keep = {rid: sw / total_w for rid, sw in acc.items() if (sw / total_w) >= share}
             if not keep:
                 continue
             try:
                 order = [rid for (rid,) in db.execute("select rid from r where r match ? order by bm25(r, 4.0, 1.0)",
-                                                      (" OR ".join('"%s"' % w for w in words),))]
+                                                      (order_q,))]
             except sqlite3.Error:
                 order = sorted(keep)
             pos = {rid: i for i, rid in enumerate(order)}
-            for i, rid in enumerate(sorted(keep, key=lambda r: (-keep[r], pos.get(r, 10 ** 6)))):
+            for i, rid in enumerate(sorted(keep, key=lambda r: (-keep[r], pos.get(r, 10 ** 6), r))):
                 out.setdefault(rid, []).append(i)
         return out
 
@@ -196,8 +230,8 @@ def block(rs, wordings, result_paths, n=6, shown=None):
     for i, p in enumerate(result_paths):
         for rid, _ in rs.by_path.get(p, []):
             cited.setdefault(rid, i)
-    # fused like find: each wording that matches all of a record's terms adds 1/(60 + rank); citing a returned
-    # document adds the same for that document's rank
+    # fused like find: each wording that matches enough of a record's IDF-weighted terms adds 1/(RRF_K + rank);
+    # citing a returned document adds the same for that document's rank
     score = collections.Counter()
     for rid, ranks in hits.items():
         score[rid] += sum(1 / (core.RRF_K + r) for r in ranks)

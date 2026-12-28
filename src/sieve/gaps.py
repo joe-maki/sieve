@@ -11,7 +11,7 @@ seconds. Two checks per matching section:
 
 Retrieval only: string matching over files. A hit is a pointer for the agent to open, not a verdict.
 """
-import collections, datetime, fnmatch, glob, json, os, re, shlex, time
+import collections, datetime, fnmatch, glob, json, os, re, shlex, sqlite3, time
 from pathlib import Path
 
 from . import calls as CALLS, core
@@ -306,16 +306,29 @@ def rank_sections(c, queries, within="", since=None):
     since_ts = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
         if since else 0
     score, hits = collections.Counter(), collections.defaultdict(list)
+    sql = ("select s.id from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
+           "where fts match ? and d.path like ? and d.mtime>=? "
+           f"order by bm25(fts,{','.join(map(str, core.BM25_W))}), d.path, s.line "
+           f"limit {core.SECTION_CAP}")
     for qi, q in enumerate(queries):
-        words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', q)]
-        if not words:
+        primary, fallback, _ = core.parse_query(q)
+        if not primary:
             continue
-        fq = " OR ".join('"%s"' % w.replace('"', "") for w in words)
-        rows = c.execute("select s.id from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
-                         "where fts match ? and d.path like ? and d.mtime>=? "
-                         f"order by bm25(fts,{','.join(map(str, core.BM25_W))}), d.path, s.line "
-                         f"limit {core.SECTION_CAP}",
-                         (fq, f"%{within}%", float(since_ts))).fetchall()
+        rows = []
+        try:
+            rows = c.execute(sql, (primary, f"%{within}%", float(since_ts))).fetchall()
+        except sqlite3.OperationalError:
+            safe = fallback or core._flat_query(q, all_terms=False)
+            if safe:
+                try:
+                    rows = c.execute(sql, (safe, f"%{within}%", float(since_ts))).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+        if not rows and fallback:
+            try:
+                rows = c.execute(sql, (fallback, f"%{within}%", float(since_ts))).fetchall()
+            except sqlite3.OperationalError:
+                continue
         for r, (sid,) in enumerate(rows, 1):
             score[sid] += 1 / (core.RRF_K + r)
             hits[sid].append(qi)
@@ -462,7 +475,8 @@ def summary_status(title, body, own_path, summaries):
 
 # ---------- command ----------
 
-def gaps(c, queries, seen_text=(), seen_ranges=None, n=25, within="", since=None, pool=60, data=False):
+def gaps(c, queries, seen_text=(), seen_ranges=None, n=25, within="", since=None, pool=60, data=False,
+         max_per_doc=6):
     t0 = time.time()
     seen_ranges = seen_ranges or {}
     score, hits = rank_sections(c, queries, within, since)
@@ -470,7 +484,17 @@ def gaps(c, queries, seen_text=(), seen_ranges=None, n=25, within="", since=None
     rows = section_rows(c, ranked)
     if not data:      # records (JSON/YAML/TXT) match prose wordings by accident; leave them to `find`
         ranked = [s for s in ranked if s in rows and core.kind_of(rows[s][0]) == "doc"]
-    top = ranked[:pool]
+    top, per_doc = [], collections.Counter()
+    for sid in ranked:
+        if sid not in rows:
+            continue
+        p = rows[sid][0]
+        if max_per_doc and per_doc[p] >= max_per_doc:
+            continue
+        per_doc[p] += 1
+        top.append(sid)
+        if len(top) >= pool:
+            break
     summaries = summary_paths(c)
     out = []
     for r, sid in enumerate(top, 1):
@@ -495,14 +519,19 @@ def gaps(c, queries, seen_text=(), seen_ranges=None, n=25, within="", since=None
         if len(lst) < 3:
             continue
         cov = [(r, sid, coverage(rows[sid][0], rows[sid][3], rows[sid][4], seen_text, seen_ranges)) for r, sid in lst]
-        if not any(cv >= 0.3 for _, _, cv in cov):
+        read_n = sum(1 for _, _, cv in cov if cv >= 0.3)
+        if not read_n:
             continue
         unread = [(r, sid) for r, sid, cv in cov if cv < 0.3]
         if not unread:
             continue
-        opened.append({"path": path, "matching_sections": len(lst), "read": len(lst) - len(unread),
-                       "unread": [{"rank": r, "line": rows[sid][3], "section": rows[sid][5], "title": rows[sid][1],
-                                   "numbers": len(distinctive_numbers(rows[sid][6]))} for r, sid in unread]})
+        unread_rows = [{"rank": r, "line": rows[sid][3], "section": rows[sid][5], "title": rows[sid][1],
+                        "numbers": len(distinctive_numbers(rows[sid][6]))} for r, sid in unread]
+        n_unread_nums = sum(1 for u in unread_rows if u["numbers"])
+        if read_n / len(lst) > 0.65 and n_unread_nums < 2:
+            continue
+        opened.append({"path": path, "matching_sections": len(lst), "read": read_n,
+                       "unread": unread_rows})
     opened.sort(key=lambda d: -len(d["unread"]))
     return {"wordings": list(queries), "sections_matched": len(score), "pool": len(out),
             "seconds": round(time.time() - t0, 2), "summaries_checked": len(summaries), "sections": out,
@@ -530,10 +559,17 @@ def render(res, n=25, show=print):
                 f"{s['numbers']} numbers · read {int(100 * s['coverage'])}%{flag}{tail}")
 
     for d in res.get("opened_docs", [])[:5]:
-        show(f"\nOPENED BUT MOSTLY UNREAD: {core.short(d['path'])} · {d['read']} of {d['matching_sections']} matching "
-             f"sections read. Unread, by match (with numbers):")
-        for u in [u for u in d["unread"] if u["numbers"]][:n]:
-            show(f"  :{u['line']} #{u['section']}  {u['title'][:90]}  ({u['numbers']} numbers)")
+        with_nums = [u for u in d["unread"] if u["numbers"]]
+        if with_nums:
+            show(f"\nOPENED BUT MOSTLY UNREAD: {core.short(d['path'])} · {d['read']} of {d['matching_sections']} matching "
+                 f"sections read. Unread, by match (with numbers):")
+            for u in with_nums[:n]:
+                show(f"  :{u['line']} #{u['section']}  {u['title'][:90]}  ({u['numbers']} numbers)")
+        elif d["matching_sections"] and d["read"] / d["matching_sections"] <= 0.5 and d["unread"]:
+            show(f"\nOPENED BUT MOSTLY UNREAD: {core.short(d['path'])} · {d['read']} of {d['matching_sections']} matching "
+                 f"sections read. Top unread sections:")
+            for u in d["unread"][:3]:
+                show(f"  :{u['line']} #{u['section']}  {u['title'][:90]}")
     unseen = [s for s in secs if s["state"] != "seen" and not s["is_summary"]]
     show(f"\nNOT READ, ranked ({len(unseen)}; open the ones with numbers that bear on the question):")
     for s in unseen[:n]:

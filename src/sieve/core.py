@@ -51,8 +51,19 @@ DEFAULTS = {
     "sensitive_terms": {},
 }
 BM25_W = (2.0, 1.5, 4.0, 1.0)                        # path, breadcrumb, title, body
-RRF_K = 60                                           # the usual reciprocal-rank-fusion constant
+RRF_K = 20                                           # sharper than 60 so single-wording bullseyes beat generic hits
+DATA_DEMOTE = 0.4                                    # downweight data files for prose wordings (no field/file tokens)
 SECTION_CAP = 4000
+STOP = frozenset("a an and are as at be but by can did do does for from has have how i in is it its me my no not of "
+                 "on or our so that the their them then there these this to was we were what when where which who "
+                 "why will with you your vs versus about into over under between through only all any some more most "
+                 "than".split())
+_DATA_QUERY_RE = re.compile(
+    r"(?:\.(?:json|jsonl|yaml|yml|toml|csv|tsv|txt|log|xlsx|xls|ods|parquet)\b|"
+    r"\b(?:spreadsheets?|workbooks?|worksheets?|xlsx|csv|tsv)\b|"
+    r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b[a-z][a-z0-9]*\.[a-z][a-z0-9_]+\b)",
+    re.I,
+)
 KINDS = {"doc": [".md", ".markdown", ".rst", ".org"],
          "data": [".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".parquet", ".feather", ".arrow", ".xlsx", ".xls",
                   ".ods", ".sqlite", ".db", ".duckdb", ".npy", ".npz", ".pkl", ".pickle", ".h5", ".hdf5",
@@ -754,47 +765,247 @@ def tag(lin):
 
 # ---------- ranking ----------
 
-def rank(c, query, within="", since=None, all_terms=False):
-    """Ranked documents for one wording: [(path, mtime, n_section_hits, [(crumb, title, line, snippet, number)])]
-    plus whether the section cap was reached. A document ranks by its best section."""
-    words = [t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+', query)]
-    if not words:
-        return [], False
-    q = (" AND " if all_terms else " OR ").join('"%s"' % w.replace('"', "") for w in words)
-    since = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
-        if since else 0
-    rows = c.execute(
-        "select d.path,d.mtime,d.sha,s.crumb,s.title,s.line,snippet(fts,3,'«','»','…',18),"
-        "s.id-(select min(id) from secs where doc=s.doc)+1 "
+def wants_data(queries):
+    """True when any wording names a data extension, snake_case field, or dotted key."""
+    return any(_DATA_QUERY_RE.search(q) for q in queries)
+
+
+def _fts_term(raw):
+    """Format one token or quoted phrase safely for SQLite FTS5 (allowing plain alphanumeric prefix*)."""
+    t = raw.strip()
+    if not t:
+        return None
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        inner = t[1:-1].replace('"', "").strip()
+        return f'"{inner}"' if inner else None
+    if t.endswith("*"):
+        stem = t[:-1].strip()
+        if len(stem) >= 2 and re.fullmatch(r"[A-Za-z0-9_]+", stem):
+            return f"{stem}*"
+        stem = stem.replace('"', "").strip()
+        return f'"{stem}"' if stem else None
+    t = t.replace('"', "").strip()
+    return f'"{t}"' if t else None
+
+
+def _split_alts(text):
+    """Split on | outside double quotes."""
+    return [m.group(0).strip() for m in re.finditer(r'(?:"[^"]*"|[^|])+', text) if m.group(0).strip()]
+
+
+def _flat_query(query, all_terms=False):
+    """Flat OR (or AND) FTS5 query with unquoted stopwords and bare 1-char alnum tokens stripped."""
+    raw = re.findall(r'"[^"]+"|[\w\'-]+\*?', query)
+    if not raw:
+        return ""
+    kept = [w for w in raw if w.startswith('"') or (w.lower() not in STOP and not (len(w) == 1 and w.isalnum()))]
+    use = kept or raw
+    terms = list(dict.fromkeys(ft for ft in (_fts_term(w) for w in use) if ft))
+    if not terms:
+        return ""
+    return (" AND " if all_terms else " OR ").join(terms)
+
+
+def parse_query(query, all_terms=False):
+    """Compile a user wording into (primary_fts, fallback_fts_or_None, rendered_groups).
+
+    Supports grouped grep-style lexical probes such as `(cache|redis|ttl) (evict*|stale)` or `a|b c|d`,
+    compiled to FTS5 `("cache" OR "redis" OR "ttl") AND (evict* OR "stale")`. Plain ungrouped wordings
+    compile to flat OR (or AND with all_terms=True) with unquoted English stopwords stripped.
+    """
+    items = re.findall(r'\([^()]+\)|"[^"]+"|\S+', query)
+    paren_count = sum(1 for t in items if t.startswith("(") and t.endswith(")"))
+    is_grouped = any((t.startswith("(") and t.endswith(")") and "|" in t)
+                     or (not t.startswith('"') and "|" in t) for t in items) or paren_count >= 2
+    if is_grouped:
+        groups = []
+        for t in items:
+            if t.startswith('"') and t.endswith('"'):
+                ft = _fts_term(t)
+                if ft:
+                    groups.append([ft])
+                continue
+            inner = t[1:-1].strip() if (t.startswith("(") and t.endswith(")")) else t.strip("()").strip()
+            if not inner:
+                continue
+            if "|" in inner:
+                alts = list(dict.fromkeys(ft for alt in _split_alts(inner)
+                                          for ft in [_fts_term(alt)] if ft))
+                if alts:
+                    groups.append(alts)
+            elif t.startswith("(") and t.endswith(")"):
+                raw = re.findall(r'"[^"]+"|[\w\'-]+\*?', inner)
+                kept = [w for w in raw if w.startswith('"') or (w.lower() not in STOP and not (len(w) == 1 and w.isalnum()))]
+                alts = list(dict.fromkeys(ft for ft in (_fts_term(w) for w in (kept or raw)) if ft))
+                if alts:
+                    groups.append(alts)
+            else:
+                raw = re.findall(r'"[^"]+"|[\w\'-]+\*?', inner)
+                kept = [w for w in raw if w.startswith('"') or (w.lower() not in STOP and not (len(w) == 1 and w.isalnum()))]
+                for w in kept:
+                    ft = _fts_term(w)
+                    if ft:
+                        groups.append([ft])
+        if groups:
+            rendered = [g[0] if len(g) == 1 else "(" + " OR ".join(g) + ")" for g in groups]
+            primary = " AND ".join(rendered)
+            flat_terms = list(dict.fromkeys(term for g in groups for term in g))
+            fallback = " OR ".join(flat_terms) if len(groups) > 1 else None
+            return primary, fallback, rendered
+    return _flat_query(query, all_terms=all_terms), None, []
+
+
+def _is_archive_path(path):
+    low = path.lower()
+    return "/archive/" in low or "/old/" in low or "/deprecated/" in low
+
+
+def _run_fts_rows(c, fts_q, within, since_ts):
+    return c.execute(
+        "select d.path,d.mtime,d.sha,d.id,s.id,s.crumb,s.title,s.line "
         "from fts join secs s on s.id=fts.rowid join docs d on d.id=s.doc "
         "where fts match ? and d.path like ? and d.mtime>=? "
         f"order by bm25(fts,{','.join(map(str, BM25_W))}), d.path, s.line limit {SECTION_CAP}",  # ties: stable
-        (q, f"%{within}%", float(since))).fetchall()
-    docs, shas = collections.OrderedDict(), set()
-    for path, mt, sha, crumb, title, line, snip, num in rows:
+        (fts_q, f"%{within}%", float(since_ts))).fetchall()
+
+
+def _hydrate_snippets(c, fts_q, doc_secs, max_secs=2):
+    """Hydrate (snippet, section_number) ONLY for the requested (doc_id, [(sid, crumb, title, line), ...]) pairs."""
+    if not doc_secs:
+        return {}
+    doc_ids = list(dict.fromkeys(did for did, _ in doc_secs))
+    ph_docs = ",".join("?" * len(doc_ids))
+    min_sids = dict(c.execute(f"select doc, min(id) from secs where doc in ({ph_docs}) group by doc", doc_ids))
+    sids = [sec[0] for _, secs in doc_secs for sec in secs[:max_secs]]
+    snips = {}
+    if fts_q and sids:
+        ph_s = ",".join("?" * len(sids))
+        try:
+            snips = dict(c.execute(
+                f"select rowid, snippet(fts,3,'«','»','…',18) from fts where fts match ? and rowid in ({ph_s})",
+                [fts_q] + sids))
+        except sqlite3.OperationalError:
+            snips = {}
+    out = {}
+    for did, secs in doc_secs:
+        base = min_sids.get(did, 0)
+        for sid, crumb, title, line in secs[:max_secs]:
+            out[sid] = (snips.get(sid, ""), (sid - base + 1) if base else 1)
+    return out
+
+
+def hydrate_doc_sections(c, entries, max_secs=2):
+    """Hydrate snippets and section numbers in batches grouped by winning FTS query.
+    entries: [(path, fts_q, doc_id, [(sid, crumb, title, line), ...])].
+    Returns {path: [(crumb, title, line, snippet, number), ...]}.
+    """
+    by_q = collections.defaultdict(list)
+    for path, fts_q, did, secs in entries:
+        by_q[fts_q or ""].append((path, did, secs))
+    out = {}
+    for fts_q, items in by_q.items():
+        info = _hydrate_snippets(c, fts_q, [(did, secs) for _, did, secs in items], max_secs=max_secs)
+        for path, _, secs in items:
+            hydrated = []
+            for sid, crumb, title, line in secs:
+                snip, num = info.get(sid, ("", 0))
+                hydrated.append((crumb, title, line, snip, num))
+            out[path] = hydrated
+    return out
+
+
+def _rank_raw(c, query, within="", since=None, all_terms=False):
+    """Like rank(), but returns raw unhydrated rows + the FTS query that matched.
+    Returns ([(path, mtime, n_section_hits, doc_id, [(sid, crumb, title, line), ...])], capped, used_fts_q).
+    """
+    primary, fallback, _ = parse_query(query, all_terms=all_terms)
+    if not primary:
+        return [], False, ""
+    since_ts = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
+        if since else 0
+    rows, used_q = [], primary
+    try:
+        rows = _run_fts_rows(c, primary, within, since_ts)
+    except sqlite3.OperationalError:
+        safe = fallback or _flat_query(query, all_terms=False)
+        if safe:
+            try:
+                rows = _run_fts_rows(c, safe, within, since_ts)
+                used_q = safe
+            except sqlite3.OperationalError:
+                return [], False, ""
+    if not rows and fallback:
+        try:
+            rows = _run_fts_rows(c, fallback, within, since_ts)
+            used_q = fallback
+        except sqlite3.OperationalError:
+            return [], False, ""
+    docs, shas = collections.OrderedDict(), {}
+    for path, mt, sha, did, sid, crumb, title, line in rows:
         if path not in docs:
-            if sha in shas:          # identical copy elsewhere
-                continue
-            shas.add(sha)
-            docs[path] = (mt, [])
-        docs[path][1].append((crumb, title, line, snip, num))
-    return [(p, mt, len(ss), ss) for p, (mt, ss) in docs.items()], len(rows) == SECTION_CAP
+            prev = shas.get(sha)
+            if prev is not None:
+                # Identical copy elsewhere: prefer a non-archive path over an archive/old copy.
+                if _is_archive_path(prev) and not _is_archive_path(path):
+                    docs[path] = (mt, did, [])
+                    shas[sha] = path
+                    docs.pop(prev, None)
+                else:
+                    continue
+            else:
+                shas[sha] = path
+                docs[path] = (mt, did, [])
+        docs[path][2].append((sid, crumb, title, line))
+    return [(p, mt, len(ss), did, ss) for p, (mt, did, ss) in docs.items()], len(rows) == SECTION_CAP, used_q
 
 
-def rank_many(c, queries, within="", since=None, all_terms=False):
-    """Several wordings of one question, fused by reciprocal rank: score = sum of 1 / (60 + rank).
-    A document several wordings agree on beats one that a single wording ranks high.
-    Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag."""
+def rank(c, query, within="", since=None, all_terms=False, hydrate_top=50):
+    """Ranked documents for one wording: [(path, mtime, n_section_hits, [(crumb, title, line, snippet, number)])]
+    plus whether the section cap was reached. A document ranks by its best section.
+    hydrate_top limits snippet/section-number hydration to the top N docs (0 skips hydration; None hydrates all).
+    """
+    raw, capped, used_q = _rank_raw(c, query, within, since, all_terms)
+    limit = len(raw) if hydrate_top is None else max(0, int(hydrate_top))
+    hyd = hydrate_doc_sections(c, [(p, used_q, did, ss) for p, _, _, did, ss in raw[:limit]]) if limit and raw else {}
+    out = []
+    for p, mt, n, _, ss in raw:
+        if p in hyd:
+            out.append((p, mt, n, hyd[p]))
+        else:
+            out.append((p, mt, n, [(crumb, title, line, "", 0) for _, crumb, title, line in ss]))
+    return out, capped
+
+
+def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30):
+    """Several wordings of one question, fused by reciprocal rank: score = sum of mult / (RRF_K + rank).
+    A document several wordings agree on beats one that a single wording ranks high; data files are
+    downweighted per wording unless that wording contains a data filename, snake_case field, or dotted key.
+    Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
+    """
     score, best, hit_by, capped = collections.Counter(), {}, collections.defaultdict(list), False
     for qi, q in enumerate(queries):
-        ranked, cap = rank(c, q, within, since, all_terms)
+        demote = not wants_data([q])
+        ranked, cap, used_q = _rank_raw(c, q, within, since, all_terms)
         capped |= cap
-        for r, (path, mt, n, ss) in enumerate(ranked, 1):
-            score[path] += 1 / (RRF_K + r)
+        for r, (path, mt, n, did, ss) in enumerate(ranked, 1):
+            mult = DATA_DEMOTE if (demote and kind_of(path) == "data") else 1.0
+            score[path] += mult / (RRF_K + r)
             hit_by[path].append((qi, r))
             if path not in best or r < best[path][0]:
-                best[path] = (r, mt, n, ss)
-    return [(p, best[p][1], best[p][2], best[p][3], score[p], hit_by[p]) for p, _ in score.most_common()], capped
+                best[path] = (r, mt, n, did, ss, used_q)
+    ordered = score.most_common()
+    limit = len(ordered) if hydrate_top is None else max(0, int(hydrate_top))
+    lex_to_hyd = [
+        (p, best[p][5], best[p][3], best[p][4])
+        for p, _ in ordered[:limit] if p in best
+    ]
+    hyd = hydrate_doc_sections(c, lex_to_hyd) if lex_to_hyd else {}
+    out = []
+    for p, sc in ordered:
+        _, mt, n, _, ss, _ = best[p]
+        secs = hyd[p] if p in hyd else [(crumb, title, line, "", 0) for _, crumb, title, line in ss]
+        out.append((p, mt, n, secs, sc, hit_by[p]))
+    return out, capped
 
 
 def short(path):

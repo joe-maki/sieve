@@ -118,6 +118,21 @@ class Records(unittest.TestCase):
         self.assertIn("F-001", rs.match(["paragraphs per second laptop"]))
         self.assertNotIn("F-001", rs.match(["laptop volcano eruption magma"]))   # 1 of 4 terms is not a match
 
+    def test_match_idf_prefers_rare_terms(self):
+        rs = RC.load([self.export])
+        # "study"/"report"/"results" are stripped from flat matching; rare token "laptop" carries the weight
+        self.assertIn("F-001", rs.match(["laptop study report results"]))
+
+    def test_match_grouped_dedupes_per_group(self):
+        rs = RC.load([self.export])
+        self.assertIn("F-001", rs.match(["(detector|classifier|model) (speed|throughput|laptop)"]))
+        # F-001 matches both synonyms in group 1, none in group 2 -> must NOT satisfy 2-group match
+        self.assertNotIn("F-001", rs.match(["(detector|grades) (volcano|magma)"]))
+        out = self.find("(detector|classifier|model) (speed|throughput|laptop)")
+        head = out.split("newest of the top 30")[0]
+        self.assertIn("RECORDED", head)
+        self.assertIn("F-001 · The detector grades", head)
+
     def test_default_only_under_the_users_config(self):
         saved = core.CFG.data.pop("records_graphs")
         try:
