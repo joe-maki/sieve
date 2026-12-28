@@ -12,6 +12,8 @@ license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
+pdf-lite = ["pypdf>=4.0"]
+pdf = ["pymupdf>=1.24", "pillow>=10.0"]
 semantic = ["model2vec>=0.3", "numpy>=1.24"]
 
 [project.scripts]

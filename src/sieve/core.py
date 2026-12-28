@@ -2,7 +2,8 @@
 import collections, datetime, fnmatch, hashlib, json, os, re, sqlite3, sys, time
 from pathlib import Path
 
-from .formats import MARKDOWN, doc_sections
+from .formats import MARKDOWN, doc_sections, parse_frontmatter
+from . import office
 
 
 def _no_network(event, _args):
@@ -29,6 +30,21 @@ DEFAULTS = {
     # [{"why": "label", "globs": ["/abs/path/*"], "keep_names_re": "^(README|REPORT)[^/]*\\.md$"}]
     "skip": [],
     "max_bytes": 2_000_000,
+    # opt-in Office (.docx/.xlsx/.pptx) and .pdf extraction + indexing (pure stdlib OOXML; optional fitz/pypdf)
+    "office_pdf": False,
+    "binary_max_bytes": 15_000_000,
+    # opt-in external OCR command hook for image-only PDFs (e.g. ["ocrmypdf_txt", "{path}"] or shell-free string)
+    "pdf_ocr_cmd": None,
+    # opt-in small CSV/TSV indexing (0 = disabled; e.g. 1_000_000 indexes CSVs <= 1 MB with repeating headers)
+    "csv_max_bytes": 0,
+    # opt-in doc-ID cross-reference resolution (e.g. INC-2026-0530, POL-FIN-003) into the links table
+    "id_links": False,
+    # multiplier applied per wording in rank_many() when YAML frontmatter `status:` is deprecated/superseded/etc.
+    "stale_demote": 0.55,
+    # boost exact rare structured IDs (e.g. OPP-2026-61421, INV-2024-100883) when <= rare_id_max_docs match
+    "rare_id_max_docs": 10,
+    # show unindexed-file filename hints in `find` when matching .pdf/.docx/.xlsx/.pptx/.csv sit skipped
+    "skipped_hints": True,
     "container_subdirs": 15,
     "index": str(DEFAULT_INDEX),
     # git worktrees of repos under the roots (`.git` file → gitdir …/.git/worktrees/NAME): index only the documents
@@ -66,6 +82,7 @@ _DATA_QUERY_RE = re.compile(
     r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b[a-z][a-z0-9]*\.[a-z][a-z0-9_]+\b)",
     re.I,
 )
+_RARE_ID_RE = re.compile(r"\b[A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d{2,}(?:-\d+)?\b")
 KINDS = {"doc": [".md", ".markdown", ".rst", ".org"],
          "data": [".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".parquet", ".feather", ".arrow", ".xlsx", ".xls",
                   ".ods", ".sqlite", ".db", ".duckdb", ".npy", ".npz", ".pkl", ".pickle", ".h5", ".hdf5",
@@ -142,6 +159,13 @@ def reload(path=None):
 
 # ---------- index ----------
 
+STALE_STATUSES = frozenset({"deprecated", "superseded", "obsolete", "retired", "archived"})
+DRAFT_STATUSES = frozenset({"draft", "in review", "in-review", "wip", "proposed"})
+_DOC_ID_RE = re.compile(r"^[A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?$")
+_HEAD_ID_RE = re.compile(r"^([A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?)\b")
+_TABLE_ID_RE = re.compile(r"^\|\s*`?([A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?)`?\s*\|")
+_SKIPPED_CAP = 50_000
+
 SCHEMA = """
   create table if not exists docs(id integer primary key, path text unique, mtime real, size int, sha text);
   create table if not exists secs(id integer primary key, doc int, crumb text, title text, line int);
@@ -154,7 +178,12 @@ SCHEMA = """
   create table if not exists unresolved(doc int, line int, raw text, ctx text, how text);
   create index if not exists unresolved_doc on unresolved(doc);
   create table if not exists unresdone(doc integer primary key);
-  create table if not exists worktrees(path text primary key, trunk text, name text, branch text, last_commit real);"""
+  create table if not exists worktrees(path text primary key, trunk text, name text, branch text, last_commit real);
+  create table if not exists doc_meta(doc integer primary key, status text, doc_date real, review_date real, doc_id text, scanned int default 0);
+  create table if not exists skipped_files(path text primary key, ext text, size int);
+  create table if not exists index_meta(key text primary key, val text);
+  create table if not exists visual_regions(doc int, page int, region_idx int, kind text, bbox text, img_sha text, repeated int default 0, nearby text);
+  create index if not exists visual_regions_doc on visual_regions(doc);"""
 
 
 def connect():
@@ -245,25 +274,30 @@ def _same_file(a, b, sa):
         return False
 
 
-def candidates(skipped, found=None):
+def candidates(skipped, found=None, skipped_records=None):
     """Documents to index under the roots: (path, stat). With `found` (a dict; the worktrees option on), worktrees
     of repos under the roots are collected into it and their differing documents yielded too."""
-    exts = tuple(CFG.data["doc_exts"])
+    exts = (
+        tuple(CFG.data["doc_exts"])
+        + (tuple(office.BINARY_DOC_EXTS) if CFG.data.get("office_pdf") else ())
+        + (tuple(office.CSV_EXTS) if (CFG.data.get("csv_max_bytes") or 0) > 0 else ())
+    )
     own_dirs, own_files = own_outputs()
     for root in CFG.roots:
         if not os.path.isdir(root):
             print(f"warning: root missing: {root}", file=sys.stderr)
             continue
-        yield from _walk(root, skipped, exts, own_dirs, own_files, found)
+        yield from _walk(root, skipped, exts, own_dirs, own_files, found, skipped_records=skipped_records)
     if found is not None:          # worktrees outside every root: only what differs from the trunk
         outside = [w for w in found.values() if not any(w["path"].startswith(r.rstrip("/") + "/") for r in CFG.roots)]
         _WT_ROOTS[:] = [w["path"] for w in outside]           # their links resolve as inside a root
         for w in outside:
             if os.path.isdir(w["path"]):
-                yield from _walk(w["path"], skipped, exts, own_dirs, own_files, found, wt=w)
+                yield from _walk(w["path"], skipped, exts, own_dirs, own_files, found, wt=w,
+                                 skipped_records=skipped_records)
 
 
-def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None):
+def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None, skipped_records=None):
     """Documents under one folder. With `found` (worktrees on), a trunk's worktrees are collected into it, and
     files inside a worktree (`wt`, or one met on the way) are yielded only if they differ from the trunk's copy."""
     bulk = {}                                   # folder -> types treated as data in its subtree
@@ -286,13 +320,22 @@ def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None):
         bulk[dp] = bulk.get(os.path.dirname(dp), set()) | _wide_dataset_exts(dp, dn)
         per_ext = collections.Counter(os.path.splitext(f)[1].lower() for f in fn)
         for f in fn:
-            if not f.endswith(exts):
-                continue
             ext = os.path.splitext(f)[1].lower()
-            if ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
+            p = os.path.join(dp, f)
+            if not f.lower().endswith(exts):
+                if skipped_records is not None and ext in office.SKIPPED_INTEREST_EXTS and len(skipped_records) < _SKIPPED_CAP:
+                    rule = next((s for s in CFG.skip if any(fnmatch.fnmatch(p, g) for g in s["globs"])), None)
+                    if not (rule and not (rule["keep"] and rule["keep"].match(f))):
+                        try:
+                            skipped_records.append((p, ext, os.stat(p).st_size))
+                        except OSError:
+                            pass
+                continue
+            is_bin = ext in office.BINARY_DOC_EXTS
+            is_csv = ext in office.CSV_EXTS
+            if not is_bin and ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
                 skipped[f"dataset ({ext})"] += 1
                 continue
-            p = os.path.join(dp, f)
             if p in own_files:
                 skipped["sieve's own output"] += 1
                 continue
@@ -305,8 +348,15 @@ def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None):
             except OSError:
                 skipped["unreadable"] += 1
                 continue
-            if st.st_size > CFG.data["max_bytes"]:
-                skipped["over max_bytes"] += 1
+            cap_bytes = (
+                CFG.data["binary_max_bytes"] if is_bin
+                else CFG.data["csv_max_bytes"] if is_csv
+                else CFG.data["max_bytes"]
+            )
+            if st.st_size > cap_bytes:
+                skipped["over csv_max_bytes" if is_csv else "over max_bytes"] += 1
+                if is_csv and skipped_records is not None and len(skipped_records) < _SKIPPED_CAP:
+                    skipped_records.append((p, ext, st.st_size))
                 continue
             w = inside.get(dp) if found is not None else None
             if w and _same_file(p, os.path.join(w["trunk"], os.path.relpath(p, w["path"])), st):
@@ -365,31 +415,55 @@ def build(c, full=False, verbose=True, wait=None):
 
 def _build(c, full, verbose):
     t, skipped, seen, changed = time.time(), collections.Counter(), set(), 0
+    skipped_records = []
     have = {p: (i, m, s) for i, p, m, s in c.execute("select id,path,mtime,size from docs")}
+    meta_done = {d for (d,) in c.execute("select doc from doc_meta")}
     found = {} if CFG.data.get("worktrees") else None
-    for p, st in candidates(skipped, found):
+    for p, st in candidates(skipped, found, skipped_records=skipped_records):
         seen.add(p)
         old = have.get(p)
-        if old and not full and (old[1], old[2]) == (st.st_mtime, st.st_size):
+        if old and not full and (old[1], old[2]) == (st.st_mtime, st.st_size) and old[0] in meta_done:
             continue
         try:
-            text = Path(p).read_text(encoding="utf-8", errors="replace")
+            text, secs, dmeta = office.read_document(p, ocr_cmd=CFG.data.get("pdf_ocr_cmd"))
         except OSError as e:
             skipped["unreadable"] += 1
             print(f"warning: {p}: {e}", file=sys.stderr)
+            continue
+        if dmeta.get("skipped"):
+            skipped[dmeta["skipped"]] += 1
             continue
         drop(c, old[0] if old else None)
         if GENERATED_MARK in text[:300]:
             skipped["generated by sieve"] += 1
             continue
         doc = c.execute("insert into docs(path,mtime,size,sha) values(?,?,?,?)",
-                        (p, st.st_mtime, st.st_size, hashlib.sha1(text.encode()).hexdigest())).lastrowid
-        for crumb, title, line, body in doc_sections(p, text):
+                        (p, st.st_mtime, st.st_size, hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest())).lastrowid
+        ext = os.path.splitext(p)[1].lower()
+        fm = parse_frontmatter(text) if ext in MARKDOWN else {"status": None, "doc_date": None, "review_date": None, "doc_id": None}
+        c.execute("insert or replace into doc_meta(doc,status,doc_date,review_date,doc_id,scanned) values(?,?,?,?,?,?)",
+                  (doc, fm["status"], fm["doc_date"], fm["review_date"], fm["doc_id"], 1 if dmeta.get("scanned") else 0))
+        if dmeta.get("visual_regions"):
+            c.executemany(
+                "insert into visual_regions(doc,page,region_idx,kind,bbox,img_sha,repeated,nearby) values(?,?,?,?,?,?,?,?)",
+                [(doc, r["page"], r.get("region_idx", 1), r["kind"], json.dumps(r["bbox"]),
+                  r.get("img_sha") or "", 1 if r.get("repeated") else 0, r.get("nearby") or "")
+                 for r in dmeta["visual_regions"]],
+            )
+            vis_cfg = CFG.data.get("visual")
+            if isinstance(vis_cfg, dict) and vis_cfg.get("enabled"):
+                from . import visual as VIS
+                VIS.sync_doc(c, doc, p)
+        for crumb, title, line, body in secs:
             sid = c.execute("insert into secs(doc,crumb,title,line) values(?,?,?,?)",
                             (doc, crumb, title, line)).lastrowid
             c.execute("insert into fts(rowid,path,crumb,title,body) values(?,?,?,?,?)",
                       (sid, re.sub(r"[/_.\-]", " ", p.replace(HOME, "")), crumb, title, body))
-        add_links(c, doc, p, text)
+        if ext not in office.BINARY_DOC_EXTS and ext not in office.CSV_EXTS:
+            add_links(c, doc, p, text)
+        else:
+            c.execute("insert or replace into linkdone(doc) values(?)", (doc,))
+            c.execute("insert or replace into unresdone(doc) values(?)", (doc,))
         changed += 1
     gone = [v[0] for p, v in have.items() if p not in seen]
     for d in gone:
@@ -397,7 +471,17 @@ def _build(c, full, verbose):
     c.execute("delete from worktrees")
     c.executemany("insert into worktrees(path,trunk,name,branch,last_commit) values(?,?,?,?,?)",
                   [(w["path"], w["trunk"], w["name"], w["branch"], w["last_commit"]) for w in (found or {}).values()])
+    c.execute("delete from skipped_files")
+    if skipped_records:
+        c.executemany("insert or replace into skipped_files(path,ext,size) values(?,?,?)", skipped_records)
     backfill = sync_links(c)
+    if CFG.data.get("id_links"):
+        row = c.execute("select val from index_meta where key='id_links_built'").fetchone()
+        if full or changed or gone or backfill or not (row and row[0] == "1"):
+            sync_id_links(c)
+            c.execute("insert or replace into index_meta(key,val) values('id_links_built','1')")
+    elif full:
+        c.execute("delete from index_meta where key='id_links_built'")
     c.commit()
     if verbose or changed or gone or backfill:
         n = c.execute("select count(*) from docs").fetchone()[0]
@@ -443,6 +527,177 @@ def sync_links(c):
     return len(todo) + len(more)
 
 
+def sync_id_links(c):
+    """Opt-in doc-ID cross-reference resolution (`id_links: true`).
+    Maps unambiguous IDs declared in `doc_meta.doc_id`, leading `secs.title`, or Markdown table col-1
+    (e.g. `INC-2026-0530`, `POL-FIN-003`, `ACCT-102740`) to their owning doc, then links prose mentions
+    (skipping YAML frontmatter) into the standard `links` table.
+    """
+    claims = collections.defaultdict(set)
+    doc_paths = dict(c.execute("select id, path from docs"))
+    for did, doc_id in c.execute("select doc, doc_id from doc_meta where doc_id is not null and doc_id<>''"):
+        if did in doc_paths and len(doc_id) >= 5 and _DOC_ID_RE.match(doc_id):
+            claims[doc_id].add(doc_paths[did])
+    for did, title in c.execute("select doc, title from secs"):
+        if did not in doc_paths or not title:
+            continue
+        m = _HEAD_ID_RE.match(title.strip())
+        if m and len(m.group(1)) >= 5:
+            claims[m.group(1)].add(doc_paths[did])
+    # Single read pass over prose docs: collect Markdown table col-1 ID claims and cache lines for matching
+    prose_cache = {}
+    for did, path in doc_paths.items():
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in PROSE or ext in office.BINARY_DOC_EXTS:
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fm_end = parse_frontmatter(text)["end_line"] if ext in MARKDOWN else 0
+        lines = text.splitlines()
+        prose_cache[did] = (path, fm_end, lines)
+        if ext in MARKDOWN:
+            for ln_no, line in enumerate(lines, 1):
+                if ln_no <= fm_end or not line.startswith("|"):
+                    continue
+                m = _TABLE_ID_RE.match(line)
+                if m and len(m.group(1)) >= 5:
+                    claims[m.group(1)].add(path)
+    id_map = {k: next(iter(v)) for k, v in claims.items() if len(v) == 1}
+    if not id_map:
+        return 0
+    existing = {(d, t) for d, t in c.execute("select doc, target from links where target is not null")}
+    keys = sorted(id_map, key=len, reverse=True)
+    # Chunk combined regexes so very large registries stay fast and within Python's regex limits
+    patterns = [re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys[i:i + 1500]) + r")\b")
+                for i in range(0, len(keys), 1500)]
+    new_rows = []
+    for did, (path, fm_end, lines) in prose_cache.items():
+        seen_targets = set()
+        for ln_no, line in enumerate(lines, 1):
+            if ln_no <= fm_end:
+                continue
+            for rx in patterns:
+                for m in rx.finditer(line):
+                    raw = m.group(0)
+                    tgt = id_map.get(raw)
+                    if not tgt or tgt == path or tgt in seen_targets or (did, tgt) in existing:
+                        continue
+                    seen_targets.add(tgt)
+                    existing.add((did, tgt))
+                    new_rows.append((did, ln_no, raw, tgt, line.strip()[:300]))
+    if new_rows:
+        c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", new_rows)
+    return len(new_rows)
+
+
+def doc_meta_map(c, paths=None):
+    """Return {path: {"status", "doc_date", "review_date", "doc_id", "scanned"}} for requested (or all) docs."""
+    try:
+        if paths is None:
+            rows = c.execute(
+                "select d.path, m.status, m.doc_date, m.review_date, m.doc_id, m.scanned "
+                "from doc_meta m join docs d on d.id=m.doc"
+            ).fetchall()
+        elif not paths:
+            return {}
+        else:
+            plist = list(dict.fromkeys(paths))
+            ph = ",".join("?" * len(plist))
+            rows = c.execute(
+                f"select d.path, m.status, m.doc_date, m.review_date, m.doc_id, m.scanned "
+                f"from doc_meta m join docs d on d.id=m.doc where d.path in ({ph})",
+                plist,
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {p: {"status": st, "doc_date": dd, "review_date": rd, "doc_id": di, "scanned": bool(sc)}
+            for p, st, dd, rd, di, sc in rows}
+
+
+def visual_counts_map(c, paths):
+    """Return {path: {"count": non_repeated_count, "pages": distinct_pages}} for requested paths."""
+    if not paths:
+        return {}
+    plist = list(dict.fromkeys(paths))
+    ph = ",".join("?" * len(plist))
+    try:
+        rows = c.execute(
+            f"select d.path, count(*), count(distinct v.page) from visual_regions v "
+            f"join docs d on d.id=v.doc where v.repeated=0 and d.path in ({ph}) group by d.path",
+            plist,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {p: {"count": int(cnt), "pages": int(npgs)} for p, cnt, npgs in rows}
+
+
+def visual_regions_for(c, path):
+    """Return ordered visual_regions dicts for a given indexed document path."""
+    try:
+        rows = c.execute(
+            "select v.page, v.region_idx, v.kind, v.bbox, v.img_sha, v.repeated, v.nearby "
+            "from visual_regions v join docs d on d.id=v.doc where d.path=? "
+            "order by v.page, v.region_idx",
+            (path,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    out = []
+    for pg, ridx, kind, bbox_s, sha, rep, nearby in rows:
+        try:
+            bbox = json.loads(bbox_s) if bbox_s else []
+        except (TypeError, ValueError):
+            bbox = []
+        out.append({
+            "page": pg,
+            "region_idx": ridx,
+            "kind": kind,
+            "bbox": bbox,
+            "img_sha": sha,
+            "repeated": bool(rep),
+            "nearby": nearby,
+        })
+    return out
+
+
+def matching_skipped(c, queries, limit=5):
+    """Surface unindexed files (e.g. .pdf/.docx/.xlsx/.pptx/.csv) whose filename/path matches query terms."""
+    try:
+        rows = c.execute("select path, ext, size from skipped_files").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    if not rows:
+        return []
+    q_tokens = []
+    seen = set()
+    for q in queries:
+        for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]*", q):
+            low = tok.lower()
+            if len(low) < 3 or low in STOP or low in seen:
+                continue
+            seen.add(low)
+            is_id = bool(re.search(r"\d", low) and ("-" in low or "_" in low or len(low) >= 5))
+            q_tokens.append((low, is_id))
+    if not q_tokens:
+        return []
+    scored = []
+    for p, ext, sz in rows:
+        name_low = os.path.basename(p).lower()
+        name_parts = set(re.findall(r"[a-z0-9]+", name_low))
+        sc = 0.0
+        for tok, is_id in q_tokens:
+            if tok in name_low:
+                sc += 4.0 if is_id else 2.0
+            elif len(tok) >= 4 and tok in name_parts:
+                sc += 1.5
+        if sc >= 2.0:
+            scored.append((sc, -len(name_low), p, ext, sz))
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    return [(p, ext, sz) for _, _, p, ext, sz in scored[:limit]]
+
+
 def drop(c, doc):
     if doc is None:
         return
@@ -450,6 +705,8 @@ def drop(c, doc):
     c.execute("delete from linkdone where doc=?", (doc,))
     c.execute("delete from unresolved where doc=?", (doc,))
     c.execute("delete from unresdone where doc=?", (doc,))
+    c.execute("delete from doc_meta where doc=?", (doc,))
+    c.execute("delete from visual_regions where doc=?", (doc,))
     c.execute("delete from fts where rowid in (select id from secs where doc=?)", (doc,))
     c.execute("delete from secs where doc=?", (doc,))
     c.execute("delete from docs where id=?", (doc,))
@@ -488,7 +745,7 @@ def worktree_copies(c):
     return newer, copy_of
 
 
-PROSE = {".md", ".markdown", ".html", ".htm", ".rst", ".org"}
+PROSE = {".md", ".markdown", ".html", ".htm", ".rst", ".org", ".docx", ".pptx", ".pdf"}
 
 
 def kind_of(path):
@@ -987,16 +1244,42 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
     """
     score, best, hit_by, capped = collections.Counter(), {}, collections.defaultdict(list), False
+    stale_mult = float(CFG.data.get("stale_demote", 1.0))
+    stale_paths = set()
+    if stale_mult != 1.0:
+        try:
+            stale_paths = {p for (p, st) in c.execute(
+                "select d.path, m.status from doc_meta m join docs d on d.id=m.doc "
+                "where m.status is not null"
+            ) if st in STALE_STATUSES}
+        except sqlite3.OperationalError:
+            stale_paths = set()
     for qi, q in enumerate(queries):
         demote = not wants_data([q])
         ranked, cap, used_q = _rank_raw(c, q, within, since, all_terms)
         capped |= cap
         for r, (path, mt, n, did, ss) in enumerate(ranked, 1):
             mult = DATA_DEMOTE if (demote and kind_of(path) == "data") else 1.0
+            if path in stale_paths:
+                mult *= stale_mult
             score[path] += mult / (RRF_K + r)
             hit_by[path].append((qi, r))
             if path not in best or r < best[path][0]:
                 best[path] = (r, mt, n, did, ss, used_q)
+    # Rare structured-ID exact boost: a needle-in-a-haystack ID (matching <= rare_id_max_docs)
+    # bypasses DATA_DEMOTE so spreadsheets/PDFs/memos holding that exact ID surface cleanly.
+    rare_cap = int(CFG.data.get("rare_id_max_docs", 10))
+    if rare_cap > 0:
+        id_toks = list(dict.fromkeys(m.group(0) for q in queries for m in _RARE_ID_RE.finditer(q)))[:6]
+        for id_tok in id_toks:
+            id_q = f'"{id_tok}"'
+            id_ranked, _, _ = _rank_raw(c, id_q, within, since, all_terms=False)
+            if 1 <= len(id_ranked) <= rare_cap:
+                for r, (path, mt, n, did, ss) in enumerate(id_ranked, 1):
+                    mult = stale_mult if path in stale_paths else 1.0
+                    score[path] += mult / (RRF_K + r)
+                    if path not in best or r < best[path][0]:
+                        best[path] = (r, mt, n, did, ss, id_q)
     # Optional decoupled local semantic RRF fusion (prose-only doc embeddings).
     if semantic and not all_terms:
         from . import semantic as SEM

@@ -8,13 +8,72 @@ Markdown follows markdown.py. Other formats get sections that suit them:
                  so names and numbers are searchable; line numbers point at the key in the file
   plain text     markdown rules, then any section over WINDOW lines is split into WINDOW-line blocks
 """
-import json, os, re
+import datetime, json, os, re
 from html.parser import HTMLParser
 
 from .markdown import sections as md_sections
 
 WINDOW = 80
 MARKDOWN = {".md", ".markdown"}
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+def _parse_fm_date(val):
+    m = _ISO_DATE_RE.search(str(val or ""))
+    if not m:
+        return None
+    try:
+        d = datetime.date.fromisoformat(m.group(1))
+        return datetime.datetime.combine(d, datetime.time()).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_frontmatter(text):
+    """Pure-stdlib YAML frontmatter reader (leading `---` block within first 60 lines).
+
+    Returns {"status": str|None, "doc_date": float|None, "review_date": float|None, "doc_id": str|None, "end_line": int}.
+    """
+    out = {"status": None, "doc_date": None, "review_date": None, "doc_id": None, "end_line": 0}
+    if not text.startswith("---"):
+        return out
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return out
+    kv = {}
+    end_idx = 0
+    for idx in range(1, min(len(lines), 62)):
+        ln = lines[idx]
+        if ln.strip() == "---":
+            end_idx = idx + 1
+            break
+        if ln.startswith((" ", "\t", "-")):
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$", ln)
+        if m:
+            k = m.group(1).lower()
+            v = m.group(2).strip().strip("'\"")
+            if v and not v.startswith(("[", "{", "|", ">")):
+                kv[k] = v
+    if not end_idx:
+        return out
+    out["end_line"] = end_idx
+    if kv.get("status"):
+        out["status"] = kv["status"].strip().lower()
+    for dk in ("last_reviewed", "updated", "modified", "date", "created"):
+        ts = _parse_fm_date(kv.get(dk))
+        if ts is not None:
+            out["doc_date"] = ts
+            break
+    for rk in ("next_review", "review_by", "expires"):
+        ts = _parse_fm_date(kv.get(rk))
+        if ts is not None:
+            out["review_date"] = ts
+            break
+    doc_id = kv.get("doc_id") or kv.get("id")
+    if doc_id:
+        out["doc_id"] = doc_id.strip()
+    return out
 
 
 MAX_CHARS = 20000

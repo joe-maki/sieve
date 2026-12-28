@@ -226,17 +226,20 @@ def block(rs, wordings, result_paths, n=6, shown=None):
     if not rs:
         return []
     hits = rs.match(wordings)
+    loose_hits = rs.match(wordings, share=0.25)
     cited = collections.OrderedDict()
     for i, p in enumerate(result_paths):
         for rid, _ in rs.by_path.get(p, []):
             cited.setdefault(rid, i)
     # fused like find: each wording that matches enough of a record's IDF-weighted terms adds 1/(RRF_K + rank);
-    # citing a returned document adds the same for that document's rank
+    # citing a returned document boosts a matching record, or adds a top-5 cited record ONLY when it has at least
+    # partial lexical overlap (25% IDF share) — never splashing zero-overlap records from shared canon/hub files
     score = collections.Counter()
     for rid, ranks in hits.items():
         score[rid] += sum(1 / (core.RRF_K + r) for r in ranks)
     for rid, i in cited.items():
-        score[rid] += 1 / (core.RRF_K + i)
+        if rid in hits or (i < 5 and rid in loose_hits):
+            score[rid] += 1 / (core.RRF_K + i)
     pick = sorted(score, key=lambda r: (-score[r], r))
     if not pick:
         return []

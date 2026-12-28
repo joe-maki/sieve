@@ -92,12 +92,18 @@ def cmd_find(c, a):
     ranked, capped = core.rank_many(c, a.queries, a.within, a.since, a.all_terms, semantic=use_sem)
     multi = len(a.queries) > 1
     pool = ranked[:200]
+    meta50 = core.doc_meta_map(c, [r[0] for r in ranked[:50]])
+
+    def _eff_ts(path, mt):
+        dm = meta50.get(path)
+        return dm["doc_date"] if (dm and dm.get("doc_date")) else mt
+
     act = {}                                          # path -> (thread folder, newest mtime) or None
     for p, *_ in pool[:60]:
         ta = core.thread_activity(p)
         act[p] = (ta[0], ta[1][0]) if ta else None
     if a.recent:            # the 50 most relevant, newest first by the document's own date (a busy shared
-        pool = sorted(pool[:50], key=lambda r: r[1], reverse=True)   # folder would float everything in it)
+        pool = sorted(pool[:50], key=lambda r: _eff_ts(r[0], r[1]), reverse=True)   # folder would float everything in it)
     from . import records as RC
     try:
         recs = RC.load()
@@ -109,21 +115,48 @@ def cmd_find(c, a):
         print("\n".join(rblock) + "\n")
     now = datetime.datetime.now().timestamp()
     top30 = ranked[:30]                     # newest among the relevant, not among everything that shares a word
-    newest = sorted(top30, key=lambda r: r[1], reverse=True)[:3]
-    week = sum(1 for r in top30 if now - r[1] < 7 * 86400)
+    newest = sorted(top30, key=lambda r: _eff_ts(r[0], r[1]), reverse=True)[:3]
+    week = sum(1 for r in top30 if now - _eff_ts(r[0], r[1]) < 7 * 86400)
     if newest:
-        print("newest of the top 30: " + " · ".join(f"{core.short(p)} ({core.day(mt)}, #{ranked.index(r) + 1})"
+        print("newest of the top 30: " + " · ".join(f"{core.short(p)} ({core.day(_eff_ts(p, mt))}, #{ranked.index(r) + 1})"
                                                     for r in newest for p, mt in [r[:2]])
               + f"\n{week} of the top 30 changed in the last 7 days"
               + (" · newest first (--recent)" if a.recent else ""))
     hubs, stale, returned = [], [], []
     wt_newer, wt_copy = core.worktree_copies(c)
+    from . import visual as VIS
+    meta_by_path = core.doc_meta_map(c, [r[0] for r in pool[:a.n]])
+    vis_by_path = core.visual_counts_map(c, [r[0] for r in pool[:a.n]])
+    vis_ext_by_path = VIS.extracted_counts_map(c, [r[0] for r in pool[:a.n]])
+    today_ts = datetime.datetime.combine(datetime.date.today(), datetime.time()).timestamp()
     for path, mt, hits, ss, sc, by in pool[:a.n]:
         returned.append([path.replace(core.HOME, "~"), [line for _, _, line, _, _ in ss[:2]]])
         which = f", wordings {','.join(str(q + 1) for q, _ in by)}" if multi else ""
-        print(f"\n{path.replace(core.HOME, '~')}  ({core.day(mt)}, {hits} section hits{which})")
+        dm = meta_by_path.get(path) or {}
+        date_bit = core.day(mt)
+        if dm.get("doc_date") and abs(dm["doc_date"] - mt) > 86400:
+            date_bit += f" · doc {core.day(dm['doc_date'])}"
+        print(f"\n{path.replace(core.HOME, '~')}  ({date_bit}, {hits} section hits{which})")
         lin = core.lineage(c, path)
         extra = []
+        if dm.get("status") in core.STALE_STATUSES:
+            extra.append(f"⚑ frontmatter status: {dm['status']}")
+        elif dm.get("status") in core.DRAFT_STATUSES:
+            extra.append(f"status: {dm['status']}")
+        if dm.get("review_date") and dm["review_date"] < today_ts:
+            extra.append(f"⚑ review overdue ({core.day(dm['review_date'])})")
+        if dm.get("scanned"):
+            extra.append("⚑ image-only PDF (OCR required)")
+        elif (vis_by_path.get(path) or {}).get("count", 0) > 0:
+            vc = vis_by_path[path]
+            n_tot = vc["count"]
+            n_ext = vis_ext_by_path.get(path, 0)
+            if n_ext >= n_tot:
+                extra.append(f"visual-extract: {n_ext} extracted (unverified)")
+            elif n_ext > 0:
+                extra.append(f"visual-extract: {n_ext}/{n_tot} extracted (unverified) · ⚑ {n_tot - n_ext} unextracted")
+            else:
+                extra.append(f"⚑ {n_tot} unextracted visual(s)")
         citers = {p for p, _, _ in lin["cited_by"]}
         if len(citers) >= HUB_MIN:
             top = lin["cited_by"][0][0]                # cited_by is newest first
@@ -170,6 +203,12 @@ def cmd_find(c, a):
         rt_block, rt_paths = [], []
     if rt_block:
         print("\n" + "\n".join(rt_block))
+    skipped_hits = core.matching_skipped(c, a.queries) if core.CFG.data.get("skipped_hints", True) else []
+    if skipped_hits:
+        print("\nUnindexed files matching query terms (enable \"office_pdf\": true or inspect directly):")
+        for sp, sext, ssz in skipped_hits:
+            sz_lbl = f"{ssz / 1024:.0f} KB" if ssz >= 1024 else f"{ssz} B"
+            print(f"   {core.short(sp)}  ({sext}, {sz_lbl})")
     # next steps: only the ones this result calls for, plus the coverage check before answering
     print("\nNext steps for this result:")
     for p, k in sorted(hubs, key=lambda x: -x[1])[:2]:
@@ -251,7 +290,32 @@ def cmd_stale(c, path):
     st = os.stat(path)
     mt = st.st_mtime
     lin = core.lineage(c, path)
-    print(f"{core.short(path)}  (modified {core.day(mt)})\n  [{core.tag(lin)}]")
+    dm = core.doc_meta_map(c, [path]).get(path) or {}
+    date_lbl = f"modified {core.day(mt)}"
+    if dm.get("doc_date") and abs(dm["doc_date"] - mt) > 86400:
+        date_lbl += f", doc date {core.day(dm['doc_date'])}"
+    print(f"{core.short(path)}  ({date_lbl})\n  [{core.tag(lin)}]")
+    if dm.get("status") in core.STALE_STATUSES:
+        print(f"  ⚑ frontmatter status: {dm['status']}")
+    elif dm.get("status") in core.DRAFT_STATUSES:
+        print(f"  status: {dm['status']}")
+    today_ts = datetime.datetime.combine(datetime.date.today(), datetime.time()).timestamp()
+    if dm.get("review_date") and dm["review_date"] < today_ts:
+        print(f"  ⚑ review overdue ({core.day(dm['review_date'])})")
+    if dm.get("scanned"):
+        print("  ⚑ image-only PDF (OCR required)")
+    else:
+        from . import visual as VIS
+        vc = core.visual_counts_map(c, [path]).get(path)
+        if vc and vc["count"] > 0:
+            n_tot = vc["count"]
+            n_ext = VIS.extracted_counts_map(c, [path]).get(path, 0)
+            if n_ext >= n_tot:
+                print(f"  visual-extract: {n_ext} extracted (unverified)")
+            elif n_ext > 0:
+                print(f"  visual-extract: {n_ext}/{n_tot} extracted (unverified) · ⚑ {n_tot - n_ext} unextracted")
+            else:
+                print(f"  ⚑ {n_tot} unextracted visual(s) across {vc['pages']} page(s)")
     for note in worktree_notes(path, mt, *core.worktree_copies(c)):
         print(f"  {note}")
     ta = core.thread_activity(path)
@@ -625,6 +689,15 @@ def main(argv=None):
     sem.add_argument("--model", help="model id or local path (default: minishlab/potion-retrieval-32M)")
     sem.add_argument("--venv", help="venv path for model2vec + numpy")
     sem.add_argument("--full", action="store_true", help="build: re-encode all prose docs")
+    vis = sp.add_parser("visual", help="optional local CPU/MLX visual extraction sidecar for PDF graphics")
+    vis.add_argument("action", choices=["setup", "build", "status", "on", "off"])
+    vis.add_argument("--model", help="fast-pass model id or local path")
+    vis.add_argument("--escalate-model", help="escalation model id (default on Apple Silicon: Qwen3-VL-2B-Instruct-4bit)")
+    vis.add_argument("--no-escalate", action="store_true", help="disable escalation pass for this build/setup")
+    vis.add_argument("--venv", help="venv path for visual extraction runtime")
+    vis.add_argument("--full", action="store_true", help="build: re-extract all cached regions")
+    vis.add_argument("--limit", type=int, help="build: max regions to extract in this run")
+    vis.add_argument("--file", dest="file_filter", help="build: only PDFs whose path contains this substring")
     sp.add_parser("stats", help="indexed documents by area")
     sp.add_parser("doctor", help="check the install and live state")
     sc = sp.add_parser("scan", help="scan paths or staged git diff for caller-configured sensitive terms")
@@ -675,6 +748,22 @@ def main(argv=None):
             return SEM.setup(model=a.model, venv=a.venv)
         c, _ = core.connect()
         return SEM.build(c, full=a.full)
+    if a.cmd == "visual":
+        from . import visual as VIS
+        if a.action == "status":
+            return VIS.status()
+        if a.action == "on":
+            return VIS.set_enabled(True)
+        if a.action == "off":
+            return VIS.set_enabled(False)
+        if a.action == "setup":
+            esc_m = "" if a.no_escalate else a.escalate_model
+            return VIS.setup(model=a.model, escalate_model=esc_m, venv=a.venv)
+        c, writable = core.connect()
+        if not writable:
+            raise SystemExit(f"sieve: the index at {core.CFG.index} is not writable from here.")
+        esc_ov = "never" if a.no_escalate else None
+        return VIS.build(c, full=a.full, limit=a.limit, file_filter=a.file_filter, escalate_override=esc_ov)
     if a.cmd == "scan":
         return cmd_scan(a)
     if a.cmd == "usage":
@@ -760,9 +849,26 @@ def _dispatch(a):
             return SEM.setup(model=a.model, venv=a.venv)
         c, _ = core.connect()
         return SEM.build(c, full=a.full)
+    if a.cmd == "visual":
+        from . import visual as VIS
+        if a.action == "status":
+            return VIS.status()
+        if a.action == "on":
+            return VIS.set_enabled(True)
+        if a.action == "off":
+            return VIS.set_enabled(False)
+        if a.action == "setup":
+            esc_m = "" if a.no_escalate else a.escalate_model
+            return VIS.setup(model=a.model, escalate_model=esc_m, venv=a.venv)
+        c, writable = core.connect()
+        if not writable:
+            raise SystemExit(f"sieve: the index at {core.CFG.index} is not writable from here.")
+        esc_ov = "never" if a.no_escalate else None
+        return VIS.build(c, full=a.full, limit=a.limit, file_filter=a.file_filter, escalate_override=esc_ov)
     if a.cmd in ("tree", "show"):
+        from . import office as OFF
         fp = Path(a.file).expanduser()
-        secs = doc_sections(str(fp), fp.read_text(errors="replace"))
+        _, secs, _ = OFF.read_document(str(fp), ocr_cmd=core.CFG.data.get("pdf_ocr_cmd"))
         if a.cmd == "tree":
             for k, (crumb, title, line, body) in enumerate(secs, 1):
                 print(f"#{k:<4d}{line:6d} {'  ' * (crumb.count(' > ') + 1 if crumb else 0)}{title}  [{len(body.split())}w]")
