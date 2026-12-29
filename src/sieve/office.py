@@ -24,7 +24,7 @@ OFFICE_EXTS = frozenset({".docx", ".xlsx", ".pptx"})
 PDF_EXTS = frozenset({".pdf"})
 CSV_EXTS = frozenset({".csv", ".tsv"})
 BINARY_DOC_EXTS = OFFICE_EXTS | PDF_EXTS
-SKIPPED_INTEREST_EXTS = frozenset({".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".tsv"})
+SKIPPED_INTEREST_EXTS = frozenset({".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".csv", ".tsv"})
 
 
 def _local(tag: str) -> str:

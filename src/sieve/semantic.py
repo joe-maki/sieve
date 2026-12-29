@@ -42,6 +42,18 @@ LOCAL_MODEL_DIRS = {
 }
 _OP_RE = re.compile(r'[()|*"<>]')
 _MEM_CACHE = {}  # (npy_path, mtime) -> (vecs_float32, meta_docs)
+_MODEL_CACHE = {}  # (resolved_model_path, StaticModel_cls) -> StaticModel instance
+
+
+def _get_model(model_id):
+    from model2vec import StaticModel
+    resolved = _resolve_model(model_id)
+    ck = (resolved, StaticModel)
+    m = _MODEL_CACHE.get(ck)
+    if m is None:
+        m = StaticModel.from_pretrained(resolved)
+        _MODEL_CACHE[ck] = m
+    return m
 
 
 def _is_user_config():
@@ -167,8 +179,7 @@ def _encode_batch(texts, model_id, out_npy, cfg=None):
     """Encode `texts` into a unit-normalized fp16 `.npy` file at `out_npy`."""
     if _inproc_ok():
         import numpy as np
-        from model2vec import StaticModel
-        m = StaticModel.from_pretrained(_resolve_model(model_id))
+        m = _get_model(model_id)
         vecs = np.asarray(m.encode(texts), dtype=np.float32)
         if vecs.ndim == 1:
             vecs = vecs.reshape(1, -1)
@@ -205,8 +216,7 @@ def encode_texts(texts, model_id=None, cfg=None):
     model_id = model_id or cfg["model"]
     if _inproc_ok():
         import numpy as np
-        from model2vec import StaticModel
-        m = StaticModel.from_pretrained(_resolve_model(model_id))
+        m = _get_model(model_id)
         vecs = np.asarray(m.encode(list(texts)), dtype=np.float32)
         if vecs.ndim == 1:
             vecs = vecs.reshape(1, -1)
@@ -296,10 +306,9 @@ def build(conn, full=False, show=print, quiet=False):
     tmp_meta = meta_p.with_name(meta_p.name + ".tmp")
     if _inproc_ok():
         import numpy as np
-        from model2vec import StaticModel
         new_vecs = None
         if to_enc_txt:
-            m = StaticModel.from_pretrained(_resolve_model(cfg["model"]))
+            m = _get_model(cfg["model"])
             nv = np.asarray(m.encode(to_enc_txt), dtype=np.float32)
             if nv.ndim == 1:
                 nv = nv.reshape(1, -1)
@@ -367,7 +376,6 @@ def build(conn, full=False, show=print, quiet=False):
 
 def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=400, k=core.RRF_K, min_cos=None):
     import numpy as np
-    from model2vec import StaticModel
     import datetime
 
     if min_cos is None:
@@ -390,7 +398,7 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
         return []
     since_ts = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
         if since else 0.0
-    m = StaticModel.from_pretrained(_resolve_model(model_id))
+    m = _get_model(model_id)
     qvs = np.asarray(m.encode(clean_qs), dtype=np.float32)
     if qvs.ndim == 1:
         qvs = qvs.reshape(1, -1)

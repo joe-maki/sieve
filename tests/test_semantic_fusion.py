@@ -253,6 +253,73 @@ class SemanticFusionTests(unittest.TestCase):
             mb.assert_called_once_with(self.c, full=False, quiet=True)
 
 
+    def test_model_cache_reuses_same_class_and_reloads_on_change(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        npy_p, meta_p = SEM.sidecar_paths()
+        np.save(npy_p, np.array([[1.0, 0.0]], dtype=np.float16))
+        meta_p.write_text(json.dumps({
+            "version": 1, "model": "fake", "dim": 2,
+            "docs": [[1, self.approved, "sha1", 100.0]],
+        }))
+        SEM._MEM_CACHE.clear()
+        SEM._MODEL_CACHE.clear()
+        calls_a, calls_b = [], []
+
+        class FakeModelA:
+            @classmethod
+            def from_pretrained(cls, _m):
+                calls_a.append(_m)
+                return cls()
+
+            def encode(self, texts):
+                return np.array([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+        class FakeModelB:
+            @classmethod
+            def from_pretrained(cls, _m):
+                calls_b.append(_m)
+                return cls()
+
+            def encode(self, texts):
+                return np.array([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+        with mock.patch.dict(sys.modules, {"model2vec": types.SimpleNamespace(StaticModel=FakeModelA)}):
+            SEM._rank_inproc(["retention"], npy_p, meta_p, "fake", min_cos=0.25)
+            SEM._rank_inproc(["policy"], npy_p, meta_p, "fake", min_cos=0.25)
+        self.assertEqual(len(calls_a), 1)
+        with mock.patch.dict(sys.modules, {"model2vec": types.SimpleNamespace(StaticModel=FakeModelB)}):
+            SEM._rank_inproc(["retention"], npy_p, meta_p, "fake", min_cos=0.25)
+        self.assertEqual(len(calls_b), 1)
+
+    def test_build_embeds_txt_and_excludes_json(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        txt_p = _write(self.root, "notes/email.txt", "Quarterly update\nConfirmed rollout schedule for teams.\n")
+        core.build(self.c, verbose=False)
+        SEM._MODEL_CACHE.clear()
+
+        class FakeModel:
+            @classmethod
+            def from_pretrained(cls, _m):
+                return cls()
+
+            def encode(self, texts):
+                return np.array([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+        with mock.patch.dict(sys.modules, {"model2vec": types.SimpleNamespace(StaticModel=FakeModel)}):
+            res = SEM.build(self.c, full=True, quiet=True)
+        _, meta_p = SEM.sidecar_paths()
+        meta_paths = {rec[1] for rec in json.loads(meta_p.read_text())["docs"]}
+        self.assertIn(txt_p, meta_paths)
+        self.assertNotIn(self.data_plain, meta_paths)
+        self.assertEqual(res["docs"], len(meta_paths))
+
+
 class IdLinksPruningTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

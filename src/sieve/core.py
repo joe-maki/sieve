@@ -25,6 +25,9 @@ DEFAULTS = {
     # a folder holding more than this many non-markdown files of one type is a dataset (a corpus, a batch of
     # model outputs): its files are not searched, though lineage still counts them as data
     "bulk_threshold": 50,
+    # exempt folders of multi-line prose .txt files (notes, emails, transcripts) from bulk_threshold
+    "bulk_txt_prose": True,
+    "bulk_prose_txt_max": 2000,
     "skip_dir_names": ["node_modules", ".git", ".hg", ".svn", ".venv", "venv", "env", "site-packages", "dist",
                        "build", "__pycache__", ".cache", ".next", ".tox", ".mypy_cache", ".pytest_cache", "target"],
     # [{"why": "label", "globs": ["/abs/path/*"], "keep_names_re": "^(README|REPORT)[^/]*\\.md$"}]
@@ -166,8 +169,13 @@ def reload(path=None):
 STALE_STATUSES = frozenset({"deprecated", "superseded", "obsolete", "retired", "archived"})
 DRAFT_STATUSES = frozenset({"draft", "in review", "in-review", "wip", "proposed"})
 _DOC_ID_RE = re.compile(r"^[A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?$")
+_ID_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?(?![A-Za-z0-9_-])")
 _HEAD_ID_RE = re.compile(r"^([A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?)\b")
 _TABLE_ID_RE = re.compile(r"^\|\s*`?([A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d+(?:-\d+)?)`?\s*\|")
+_LOG_OR_NUM_LINE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:|\[?(?:INFO|WARN(?:ING)?|ERROR|DEBUG|TRACE|FATAL)\]?\b|"
+    r"\d+(?:[.,]\d+)?(?:\s+|\t|,))"
+)
 _SKIPPED_CAP = 50_000
 
 SCHEMA = """
@@ -220,6 +228,40 @@ def _wide_dataset_exts(dp, dn):
     for d in dn:
         has.update({os.path.splitext(e.name)[1].lower() for e in _scan(os.path.join(dp, d)) if e.is_file()})
     return {x for x, k in has.items() if x and x not in MARKDOWN and k >= 0.8 * len(dn)}
+
+
+def _is_prose_txt_dir(dp, txt_files):
+    """True when a folder of .txt files looks like multi-line prose (emails, transcripts, notes)
+    rather than logs, tabular dumps, or tiny batch outputs."""
+    if not CFG.data.get("bulk_txt_prose", True) or not txt_files:
+        return False
+    if len(txt_files) > int(CFG.data.get("bulk_prose_txt_max", 2000)):
+        return False
+    files = sorted(txt_files)
+    step = max(1, len(files) // 8)
+    sample = files[::step][:8]
+    prose_hits = 0
+    for f in sample:
+        p = os.path.join(dp, f)
+        try:
+            if os.stat(p).st_size < 300:
+                continue
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                chunk = fh.read(4096)
+        except OSError:
+            continue
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        if len(lines) < 4:
+            continue
+        avg_words = sum(len(ln.split()) for ln in lines) / len(lines)
+        long_lines = sum(1 for ln in lines if len(ln.split()) >= 8)
+        if not (avg_words >= 4.0 or long_lines >= 2):
+            continue
+        log_lines = sum(1 for ln in lines if _LOG_OR_NUM_LINE_RE.match(ln))
+        tab_lines = sum(1 for ln in lines if (ln.count("\t") >= 3 or ln.count(",") >= 3) and ln.count(" ") < 4)
+        if log_lines * 2 < len(lines) and tab_lines * 2 < len(lines):
+            prose_hits += 1
+    return prose_hits * 5 >= len(sample) * 3
 
 
 def worktree_of(path):
@@ -332,6 +374,7 @@ def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None, skipped
         dn[:] = [d for d in dn if d not in CFG.data["skip_dir_names"] and os.path.join(dp, d) not in own_dirs]
         bulk[dp] = bulk.get(os.path.dirname(dp), set()) | _wide_dataset_exts(dp, dn)
         per_ext = collections.Counter(os.path.splitext(f)[1].lower() for f in fn)
+        prose_txt_ok = None
         for f in fn:
             ext = os.path.splitext(f)[1].lower()
             p = os.path.join(dp, f)
@@ -347,8 +390,15 @@ def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None, skipped
             is_bin = ext in office.BINARY_DOC_EXTS
             is_csv = ext in office.CSV_EXTS
             if not is_bin and ext not in MARKDOWN and (per_ext[ext] > CFG.data["bulk_threshold"] or ext in bulk[dp]):
-                skipped[f"dataset ({ext})"] += 1
-                continue
+                if ext == ".txt" and ext not in bulk[dp]:
+                    if prose_txt_ok is None:
+                        prose_txt_ok = _is_prose_txt_dir(dp, [x for x in fn if os.path.splitext(x)[1].lower() == ".txt"])
+                    if not prose_txt_ok:
+                        skipped[f"dataset ({ext})"] += 1
+                        continue
+                else:
+                    skipped[f"dataset ({ext})"] += 1
+                    continue
             if p in own_files:
                 skipped["sieve's own output"] += 1
                 continue
@@ -368,7 +418,7 @@ def _walk(root, skipped, exts, own_dirs, own_files, found=None, wt=None, skipped
             )
             if st.st_size > cap_bytes:
                 skipped["over csv_max_bytes" if is_csv else "over max_bytes"] += 1
-                if is_csv and skipped_records is not None and len(skipped_records) < _SKIPPED_CAP:
+                if (is_csv or is_bin) and skipped_records is not None and len(skipped_records) < _SKIPPED_CAP:
                     skipped_records.append((p, ext, st.st_size))
                 continue
             w = inside.get(dp) if found is not None else None
@@ -463,6 +513,9 @@ def _build(c, full, verbose):
             continue
         if dmeta.get("skipped"):
             skipped[dmeta["skipped"]] += 1
+            ext = os.path.splitext(p)[1].lower()
+            if ext in office.SKIPPED_INTEREST_EXTS and len(skipped_records) < _SKIPPED_CAP:
+                skipped_records.append((p, ext, st.st_size))
             continue
         drop(c, old[0] if old else None)
         if GENERATED_MARK in text[:300]:
@@ -605,25 +658,20 @@ def sync_id_links(c):
     if not id_map:
         return 0
     existing = {(d, t) for d, t in c.execute("select doc, target from links where target is not null")}
-    keys = sorted(id_map, key=len, reverse=True)
-    # Chunk combined regexes so very large registries stay fast and within Python's regex limits
-    patterns = [re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys[i:i + 1500]) + r")\b")
-                for i in range(0, len(keys), 1500)]
     new_rows = []
     for did, (path, fm_end, lines) in prose_cache.items():
         seen_targets = set()
         for ln_no, line in enumerate(lines, 1):
-            if ln_no <= fm_end:
+            if ln_no <= fm_end or "-" not in line:
                 continue
-            for rx in patterns:
-                for m in rx.finditer(line):
-                    raw = m.group(0)
-                    tgt = id_map.get(raw)
-                    if not tgt or tgt == path or tgt in seen_targets or (did, tgt) in existing:
-                        continue
-                    seen_targets.add(tgt)
-                    existing.add((did, tgt))
-                    new_rows.append((did, ln_no, raw, tgt, line.strip()[:300]))
+            for m in _ID_MENTION_RE.finditer(line):
+                raw = m.group(0)
+                tgt = id_map.get(raw)
+                if not tgt or tgt == path or tgt in seen_targets or (did, tgt) in existing:
+                    continue
+                seen_targets.add(tgt)
+                existing.add((did, tgt))
+                new_rows.append((did, ln_no, raw, tgt, line.strip()[:300]))
     if new_rows:
         c.executemany("insert into links(doc,line,raw,target,ctx,origin) values(?,?,?,?,?,'id')", new_rows)
     return len(new_rows)
@@ -759,6 +807,7 @@ _LINK_RES = [re.compile(r"\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)"),   
              re.compile(r"(?<![\w@+.\-/~`(\[])([\w@+\-][\w@+.\-]*\.[A-Za-z][A-Za-z0-9]{0,6})\b")]  # name.ext
 
 
+_DOT_ALPHA_RE = re.compile(r"\.[A-Za-z]")
 _DOCS = set()
 
 
@@ -782,12 +831,13 @@ def worktree_copies(c):
     return newer, copy_of
 
 
-PROSE = {".md", ".markdown", ".html", ".htm", ".rst", ".org", ".docx", ".pptx", ".pdf"}
+PROSE = {".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org", ".docx", ".pptx", ".pdf"}
 
 
 def kind_of(path):
-    """doc / data / code / dir / other. An indexed prose file (markdown, HTML, ...) is a document even where
-    its extension usually means data; indexed JSON, YAML, TOML and text stay data: they are records."""
+    """doc / data / code / dir / other. An indexed prose file (markdown, HTML, .txt notes/transcripts/emails, ...)
+    is a document even where its extension usually means data; unindexed .txt (e.g. skipped bulk datasets) and
+    indexed JSON, YAML, TOML and CSV stay data: they are records."""
     if path in _DOCS and os.path.splitext(path)[1].lower() in PROSE:
         return "doc"
     if os.path.isdir(path):
@@ -875,20 +925,35 @@ def add_links(c, doc, path, text, links=True):
     reported as unresolved, never dropped. links=False records only the unresolved ones (a backfill)."""
     rows, seen, unres = {}, {}, {}
     prose = os.path.splitext(path)[1].lower() in UNRES_EXTS       # data and logs list paths, they don't cite them
+    rx0, rx1, rx2, rx3 = _LINK_RES
     for n, line in enumerate(text.splitlines(), 1):
-        if "/" not in line and "." not in line:
+        has_slash = "/" in line
+        has_dot = "." in line
+        if not has_slash and not has_dot:
             continue
-        for i, rx in enumerate(_LINK_RES):
+        active = []
+        if "](" in line:
+            active.append((0, rx0))
+        if "`" in line:
+            active.append((1, rx1))
+        if has_slash:
+            active.append((2, rx2))
+        if has_dot and _DOT_ALPHA_RE.search(line):
+            active.append((3, rx3))
+        for i, rx in active:
             for m in rx.finditer(line):
                 raw = m.group(1)
                 if raw not in seen:
                     seen[raw] = resolve(raw, path)
                 if seen[raw]:
                     rows[(n, seen[raw])] = (doc, n, raw, seen[raw], line.strip()[:300])
-                elif prose and path_like(raw, markdown=i == 0) and resolve(raw, path, self_ok=True) != path:
+                elif i != 3 and prose and path_like(raw, markdown=i == 0) and resolve(raw, path, self_ok=True) != path:
                     unres[(n, raw.strip().rstrip(".,;:)"))] = (doc, n, raw, line.strip()[:300], ref_how(raw, i == 0))
     # a token the markdown or backtick pattern resolved on this line is not also missing as a bare-path fragment
-    unres = {k: v for k, v in unres.items() if not any(k[1] in r[2] and k[0] == r[1] for r in rows.values())}
+    rows_by_line = collections.defaultdict(list)
+    for r in rows.values():
+        rows_by_line[r[1]].append(r[2])
+    unres = {k: v for k, v in unres.items() if not any(k[1] in raw for raw in rows_by_line.get(k[0], ()))}
     if links:
         c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", rows.values())
         c.execute("insert or replace into linkdone(doc) values(?)", (doc,))

@@ -500,5 +500,113 @@ class Wave1bTests(unittest.TestCase):
             c.close()
 
 
+    def test_prose_txt_bulk_exemption_and_kind(self):
+        ws = Path(self.t) / "ws"
+        prose_dir = ws / "messages"
+        log_dir = ws / "logs"
+        prose_dir.mkdir(parents=True)
+        log_dir.mkdir(parents=True)
+        body_lines = [
+            "Subject: Quarterly scheduling update for regional field teams",
+            "From: Jordan Lee",
+            "Summary: Please confirm availability for the maintenance review next Tuesday morning.",
+            "We need all team leads to share updated inspection checklists before the noon briefing.",
+            "Additional notes on equipment readiness and safety briefings are attached in the shared folder.",
+        ]
+        for i in range(60):
+            (prose_dir / f"msg_{i:03d}.txt").write_text("\n".join(body_lines) + f"\nRef note {i}: alpha cobalt.\n")
+            (log_dir / f"run_{i:03d}.txt").write_text(
+                "\n".join(f"2026-01-01T12:00:{j:02d}Z INFO worker={i} status=ok" for j in range(10)) + "\n"
+            )
+        c = self._cfg()
+        try:
+            core.build(c, verbose=False)
+            core.load_docs(c)
+            paths = {p for (p,) in c.execute("select path from docs")}
+            self.assertEqual(sum("/messages/" in p for p in paths), 60)
+            self.assertEqual(sum("/logs/" in p for p in paths), 0)
+            sample_prose = str(prose_dir / "msg_000.txt")
+            self.assertEqual(core.kind_of(sample_prose), "doc")
+            self.assertEqual(core.kind_of(str(log_dir / "run_000.txt")), "data")
+            # Prose .txt must NOT be multiplied by DATA_DEMOTE on prose queries
+            md_doc = ws / "other.md"
+            md_doc.write_text("# Other\nQuarterly scheduling update for regional field teams.\n")
+            core.build(c, verbose=False)
+            ranked, _ = core.rank_many(c, ["quarterly scheduling maintenance review inspection checklists"])
+            self.assertTrue(ranked and "/messages/" in ranked[0][0])
+        finally:
+            c.close()
+
+        # Opt-out toggle restores bulk skipping for prose .txt folders
+        c_off = self._cfg(bulk_txt_prose=False)
+        try:
+            core.build(c_off, verbose=False)
+            paths_off = {p for (p,) in c_off.execute("select path from docs")}
+            self.assertEqual(sum("/messages/" in p for p in paths_off), 0)
+        finally:
+            c_off.close()
+
+    def test_skipped_pdf_and_legacy_office_recorded(self):
+        from unittest import mock
+
+        ws = Path(self.t) / "ws"
+        ws.mkdir(parents=True)
+        pdf_miss = ws / "audit_PDF-4401.pdf"
+        pdf_ok = ws / "notes_PDF-4402.pdf"
+        pdf_miss.write_bytes(b"%PDF-1.4\nplaceholder\n")
+        pdf_ok.write_bytes(b"%PDF-1.4\nplaceholder\n")
+        for ext in (".doc", ".xls", ".ppt"):
+            (ws / f"legacy_LEG-5501{ext}").write_bytes(b"binary")
+
+        def fake_pdf(path, max_pages=120, ocr_cmd=None):
+            if "4401" in str(path):
+                return [], {"skipped": "pdf library not installed", "scanned": False}
+            return [("", "Page 1", 1, "Indexed PDF content token zeta99.")], {"scanned": False, "pages": 1}
+
+        c = self._cfg(office_pdf=True, pdf=True)
+        try:
+            with mock.patch.object(office, "pdf_sections", side_effect=fake_pdf):
+                core.build(c, verbose=False)
+            docs = {p for (p,) in c.execute("select path from docs")}
+            skipped = {p for (p,) in c.execute("select path from skipped_files")}
+            self.assertIn(str(pdf_ok), docs)
+            self.assertNotIn(str(pdf_ok), skipped)
+            self.assertNotIn(str(pdf_miss), docs)
+            self.assertIn(str(pdf_miss), skipped)
+            for ext in (".doc", ".xls", ".ppt"):
+                self.assertIn(str(ws / f"legacy_LEG-5501{ext}"), skipped)
+            out = self._find(c, "PDF-4401 audit")
+            self.assertIn("audit_PDF-4401.pdf", out)
+            out_leg = self._find(c, "LEG-5501 legacy")
+            self.assertIn("legacy_LEG-5501.doc", out_leg)
+        finally:
+            c.close()
+
+    def test_id_links_txt_and_no_prefix_substring_link(self):
+        ws = Path(self.t) / "ws"
+        ws.mkdir(parents=True)
+        target = ws / "incidents.md"
+        citer_txt = ws / "thread.txt"
+        target.write_text("# Incidents\n\n### INC-2026-0530 — Firmware withdrawal\nDetails.\n")
+        citer_txt.write_text("Follow-up note:\nReviewed INC-2026-0530-9 separately and INC-2026-0530 in detail.\n")
+        c_only_longer = ws / "longer.txt"
+        c_only_longer.write_text("Discussed INC-2026-0530-9 only.\n")
+        c = self._cfg(id_links=True)
+        try:
+            core.build(c, verbose=False)
+            rows_txt = c.execute(
+                "select raw, target from links l join docs d on d.id=l.doc where d.path=?",
+                (str(citer_txt),),
+            ).fetchall()
+            self.assertIn(("INC-2026-0530", str(target)), rows_txt)
+            rows_longer = c.execute(
+                "select raw, target from links l join docs d on d.id=l.doc where d.path=?",
+                (str(c_only_longer),),
+            ).fetchall()
+            self.assertEqual(rows_longer, [])
+        finally:
+            c.close()
+
+
 if __name__ == "__main__":
     unittest.main()
