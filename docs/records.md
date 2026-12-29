@@ -8,15 +8,11 @@ In a normal search index, summaries and status docs always rank first because th
 project. That is backwards when you care about truth: a summary is *derived* and can drift silently from the source
 lines underneath it.
 
-`sieve` solves this by keeping **documents** and **checked claims** separate:
+`sieve` keeps documents and checked claims separate:
 
-- `sieve` ranks ordinary documents (reports, specs, logs, notes).
-- A record keeper such as [`scribe`](https://github.com/joe-maki/scribe) holds **checked claims** (pinned to exact
-  cited lines and re-checked whenever those lines change) and exports them as JSON Graph Format (`scribe graph export`,
-  refreshed on every `scribe watch`).
-- `sieve` reads that single file (never importing `scribe`), shows matching checked claims **above** the search
-  results in a `RECORDED` block, tags source hits with their live check state, and **skips indexing the keeper's own
-  folders** so derived prose never competes with primary evidence.
+- `sieve` ranks ordinary documents such as reports, specs, logs, and notes.
+- A record keeper such as [`scribe`](https://github.com/joe-maki/scribe) checks claims pinned to exact source lines and exports them as JSON Graph Format (`scribe graph export`, refreshed on `scribe watch`).
+- `sieve` reads that single file without importing `scribe`. It prints matching checked claims above search results in a `RECORDED` block, tags source hits with their live check state, and skips indexing the keeper's own folders.
 
 ## What `find` shows
 
@@ -29,12 +25,12 @@ RECORDED (scribe: checked claims; 9 record(s) on this; status as of 2026-01-20 1
    F-041 · Warmup cut p95 from 840 ms to 310 ms on the staging replay · finding · current · ✓
         cites ~/work/2026-01-12-warmup/REPORT.md:14-19
 ```
-A record is shown when one wording holds at least 55 % of its IDF-weighted terms (or groups for grouped probes,
-stripping stopwords and generic meta-words; the porter stemming `find` uses), or when it cites one of the top-5
-documents `find` returns and shares at least 25 % IDF overlap (preventing zero-overlap splashes from shared
-canon/hub files). Scores are fused across wordings the way `find` fuses documents (`RRF_K = 20`). The page that
-gathers the matches leads, but only when its own text matches a wording too; a second page only on a close match.
-`✓` means the keeper's checks are clean; `⚑ rule` names the check that fired.
+A record appears when either condition holds:
+
+- One wording matches at least 55% of the record's IDF-weighted terms, weighting rarer terms higher, or matches a grouped probe. Stopwords and generic meta-words are ignored.
+- The record cites one of the top-5 search results and shares at least 25% IDF overlap.
+
+Scores fuse across wordings with reciprocal rank fusion. The page gathering the matches leads when its own text also matches a wording. `✓` means checks pass; `⚑ rule` names the check that fired.
 
 **A tag on each result that records cite**: `recorded: F-117 ✓ · FL-104 ⚑ cite-drifted`.
 
@@ -46,12 +42,12 @@ arrive through the block with their check state.
 
 ## Config
 
-| key | |
+| Key | Description |
 |---|---|
-| `records_graphs` | list of export paths. Unset: scribe's `~/.cache/scribe/graph.json` if it exists, under your own config only |
-| `records_skip_owned` | `true` (default) / `false` |
+| `records_graphs` | List of export paths. When unset, defaults to `~/.cache/scribe/graph.json` when using your personal config (`~/.config/sieve/config.json`). |
+| `records_skip_owned` | `true` (default) or `false`. Skips indexing folders listed in `metadata.owned`. |
 
-A broken or missing export never breaks `find`: the block is simply absent.
+A broken or missing export never breaks `find`; the block is omitted.
 
 ## Writing a custom exporter
 
@@ -97,10 +93,6 @@ so summaries appear only in the checked `RECORDED` block rather than outranking 
 
 ## Troubleshooting
 
-- **No `RECORDED` block appears:** verify the export file exists at a path in `records_graphs` (default:
-  `~/.cache/scribe/graph.json`), parses as valid JSON, and holds `graph.nodes` with `metadata.record` and
-  `metadata.text`. Run `sieve doctor` to inspect config and index health.
-- **Records still show up as regular search hits:** confirm `metadata.owned` lists the absolute paths to your
-  records/pages/review folders and `records_skip_owned` is not `false`.
-- **Stale check status in `RECORDED`:** `sieve` displays whatever `metadata.checks` holds at export time. Run
-  `scribe watch --force` (or your custom exporter) to refresh it.
+- **No `RECORDED` block appears:** verify the export file exists at a path in `records_graphs` (default `~/.cache/scribe/graph.json`), parses as JSON, and contains `graph.nodes` with `metadata.record` and `metadata.text`. Run `sieve doctor` to inspect config and index health.
+- **Records still appear as regular hits:** confirm `metadata.owned` lists the absolute paths to your records, pages, and review folders, and keep `records_skip_owned` set to `true`.
+- **Stale check status in `RECORDED`:** `sieve` displays `metadata.checks` as exported. Run `scribe watch --force` (or your custom exporter) to refresh it.

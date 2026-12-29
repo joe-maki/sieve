@@ -56,10 +56,9 @@
 
 ## Project auto-discovery (`discover`)
 
-Off by default. When enabled, `sieve build` (throttled by `interval_seconds`) and `sieve discover` watch configured
-parent directories for new projects and either append them to `roots` (`"mode": "auto"`) or record them as pending
-suggestions in `~/.cache/sieve/discover.json` (`"mode": "suggest"`). Removing an auto-added root from `config.json`
-is respected: it is not re-added unless you run `sieve discover unignore PATH` or pass `--recheck`.
+Off by default. When enabled, `sieve build` runs discovery on a timer (`interval_seconds`) alongside `sieve discover` to watch configured parent directories for new projects. Matches append to `roots` when `"mode"` is `"auto"`, or wait in `~/.cache/sieve/discover.json` when `"mode"` is `"suggest"`.
+
+If you remove an auto-added root from `config.json`, `sieve` remembers that choice. It will not re-add the folder unless you run `sieve discover unignore PATH` or pass `--recheck`.
 
 ```json
 "discover": {
@@ -103,10 +102,7 @@ All beside the index in `~/.cache/sieve/` unless configured elsewhere:
 | `semantic.npy`, `semantic.meta.json` | optional local semantic sidecar: fp16 doc-level embeddings for prose docs and their metadata (plus optional `semantic-venv/` created by `sieve semantic setup`) |
 | `visuals/` | content-addressed PDF visual-region crops, extraction JSON, and manifests written by the optional visual sidecar (plus optional `visual-venv/` created by `sieve visual setup`) |
 
-sieve never indexes these files or the `wide/` folder, wherever the config puts them. The listings a wide cast
-writes (map, shelf, passages) begin with a `sieve:generated` line; any file carrying that line in its first 300
-characters is skipped at index time, so a copy saved into an indexed folder can't turn into a document that cites
-everything.
+`sieve` never indexes these files or the `wide/` folder. Generated wide-cast listings begin with a `sieve:generated` marker. Any file carrying that marker in its first 300 characters is skipped at index time, so saved copies cannot distort citations.
 
 ## Extending `sieve` (practical recipes)
 
@@ -135,26 +131,17 @@ Folders holding judge packets, archived emails, or pasted logs quote paths that 
 ```
 
 ### 3. Exclude script-generated artifacts everywhere (`sieve:generated`)
-Start any generated markdown file with `<!-- sieve:generated -->` (or line 1 of a JSONL file with
-`{"_": "sieve:generated"}`). `sieve` skips any file holding that marker in its first 300 characters so derived
-summaries and manifests never outrank the evidence underneath them.
+Start generated Markdown files with `<!-- sieve:generated -->`, or start JSONL files with `{"_": "sieve:generated"}`. `sieve` skips any file containing that marker in its first 300 characters.
 
-### 4. Tailor summary & status detection (`summary_globs`, `summary_names_re`, `status_regex`)
-`sieve gaps` compares summaries against source docs, and `find`/`lineage` raise `⚑` status flags using `status_regex`.
-If your team names decision docs `ADR-*.md`, `RFC-*.md`, or `OVERVIEW-*.md`, extend `summary_names_re` or set
-`summary_globs` so `gaps` checks the docs people actually read.
+### 4. Tailor summary and status detection (`summary_globs`, `summary_names_re`, `status_regex`)
+`sieve gaps` compares summaries against source docs. `find` and `lineage` raise `⚑` status flags using `status_regex`. If your team names decision docs `ADR-*.md`, `RFC-*.md`, or `OVERVIEW-*.md`, extend `summary_names_re` or set `summary_globs`.
 
 ### 5. Plug in custom transcripts or record keepers (`routes_transcripts`, `records_graphs`)
-- Pass custom globs in `routes_transcripts` pointing at any transcript JSONL matching Claude Code or Antigravity
-  format.
-- Add any third-party record keeper's JSON Graph Format export to `records_graphs` — see [records.md](records.md)
-  for the full schema and troubleshooting tips.
+- Point `routes_transcripts` at any JSONL transcripts matching Claude Code or Antigravity format.
+- Add any third-party record keeper's JSON Graph Format export to `records_graphs`. See [records.md](records.md) for the schema and troubleshooting.
 
 ### Concrete starting presets
 
-- **Software engineering multi-repo:** set `doc_exts: [".md", ".rst", ".yaml", ".yml", ".toml"]`, skip `dist/`,
-  `coverage/`, `generated/`, and keep `^(README|ADR|RFC|POSTMORTEM|RUNBOOK)[^/]*\.md$`.
-- **ML / empirical research:** keep default `doc_exts`, skip `*/runs/*` and `*/checkpoints/*` with
-  `keep_names_re` for `README|REPORT|RESULTS|HANDOFF|PREREG`, and add `packets`/`blind` to `missing_refs_skip`.
-- **Notes / ontology / product KB:** set `doc_exts: [".md", ".markdown", ".txt", ".yaml"]`, raise `bulk_threshold`
-  if you keep hundreds of small `.md`/`.txt` notes in one flat folder, and point `summary_globs` at your index/overview docs.
+- **Software engineering multi-repo:** set `doc_exts` to `[".md", ".rst", ".yaml", ".yml", ".toml"]`. Skip `dist/`, `coverage/`, and `generated/`, while keeping `^(README|ADR|RFC|POSTMORTEM|RUNBOOK)[^/]*\.md$`.
+- **ML and empirical research:** keep default `doc_exts`. Skip `*/runs/*` and `*/checkpoints/*` with `keep_names_re` for `README|REPORT|RESULTS|HANDOFF|PREREG`, and add `packets` and `blind` to `missing_refs_skip`.
+- **Notes, ontology, or product KB:** set `doc_exts` to `[".md", ".markdown", ".txt", ".yaml"]`. Raise `bulk_threshold` for large flat folders of small notes, and point `summary_globs` at your index or overview docs.
