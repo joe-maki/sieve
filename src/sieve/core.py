@@ -176,6 +176,14 @@ _LOG_OR_NUM_LINE_RE = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:|\[?(?:INFO|WARN(?:ING)?|ERROR|DEBUG|TRACE|FATAL)\]?\b|"
     r"\d+(?:[.,]\d+)?(?:\s+|\t|,))"
 )
+_DOC_HEADER_RE = re.compile(
+    r"^(?:from|to|cc|bcc|subject|date|sent|title|author|owner|channel|source|summary|"
+    r"attendees|participants|meeting|id|thread)\s*:\s*\S",
+    re.I,
+)
+_SPEAKER_TURN_RE = re.compile(
+    r"^(?:\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s+)?([A-Za-z][A-Za-z0-9._ -]{1,28}):\s+\S"
+)
 _SKIPPED_CAP = 50_000
 
 SCHEMA = """
@@ -231,8 +239,9 @@ def _wide_dataset_exts(dp, dn):
 
 
 def _is_prose_txt_dir(dp, txt_files):
-    """True when a folder of .txt files looks like multi-line prose (emails, transcripts, notes)
-    rather than logs, tabular dumps, or tiny batch outputs."""
+    """True when a folder of .txt files looks like structured communication/note archives (emails,
+    transcripts, chat threads with metadata headers or multi-speaker turns), while rejecting plain
+    fiction/model-output corpora, logs, tabular dumps, and tiny batch outputs."""
     if not CFG.data.get("bulk_txt_prose", True) or not txt_files:
         return False
     if len(txt_files) > int(CFG.data.get("bulk_prose_txt_max", 2000)):
@@ -260,7 +269,14 @@ def _is_prose_txt_dir(dp, txt_files):
         log_lines = sum(1 for ln in lines if _LOG_OR_NUM_LINE_RE.match(ln))
         tab_lines = sum(1 for ln in lines if (ln.count("\t") >= 3 or ln.count(",") >= 3) and ln.count(" ") < 4)
         if log_lines * 2 < len(lines) and tab_lines * 2 < len(lines):
-            prose_hits += 1
+            hdr_hits = sum(1 for ln in lines[:25] if _DOC_HEADER_RE.match(ln))
+            speakers = []
+            for ln in lines[:40]:
+                m = _SPEAKER_TURN_RE.match(ln)
+                if m:
+                    speakers.append(m.group(1).strip().lower())
+            if hdr_hits >= 2 or (len(speakers) >= 3 and len(set(speakers)) >= 2):
+                prose_hits += 1
     return prose_hits * 5 >= len(sample) * 3
 
 

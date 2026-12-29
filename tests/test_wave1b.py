@@ -504,8 +504,10 @@ class Wave1bTests(unittest.TestCase):
         ws = Path(self.t) / "ws"
         prose_dir = ws / "messages"
         log_dir = ws / "logs"
+        essay_dir = ws / "essays"
         prose_dir.mkdir(parents=True)
         log_dir.mkdir(parents=True)
+        essay_dir.mkdir(parents=True)
         body_lines = [
             "Subject: Quarterly scheduling update for regional field teams",
             "From: Jordan Lee",
@@ -513,11 +515,19 @@ class Wave1bTests(unittest.TestCase):
             "We need all team leads to share updated inspection checklists before the noon briefing.",
             "Additional notes on equipment readiness and safety briefings are attached in the shared folder.",
         ]
+        essay_lines = [
+            "The morning fog drifted slowly across the harbor while fishermen checked their nets along the pier.",
+            "Wooden boats knocked softly against weathered pilings as gulls circled above the breakwater.",
+            "Inside the bakery on the corner, warm loaves cooled on steel racks beside glass jars of flour.",
+            "A faint bell chimed somewhere uphill, signaling the opening of the small coastal market square.",
+            "Shops lifted their shutters one by one while delivery carts rattled over damp cobblestones.",
+        ]
         for i in range(60):
             (prose_dir / f"msg_{i:03d}.txt").write_text("\n".join(body_lines) + f"\nRef note {i}: alpha cobalt.\n")
             (log_dir / f"run_{i:03d}.txt").write_text(
                 "\n".join(f"2026-01-01T12:00:{j:02d}Z INFO worker={i} status=ok" for j in range(10)) + "\n"
             )
+            (essay_dir / f"essay_{i:03d}.txt").write_text("\n".join(essay_lines) + f"\nParagraph {i} ends quietly.\n")
         c = self._cfg()
         try:
             core.build(c, verbose=False)
@@ -525,6 +535,7 @@ class Wave1bTests(unittest.TestCase):
             paths = {p for (p,) in c.execute("select path from docs")}
             self.assertEqual(sum("/messages/" in p for p in paths), 60)
             self.assertEqual(sum("/logs/" in p for p in paths), 0)
+            self.assertEqual(sum("/essays/" in p for p in paths), 0)
             sample_prose = str(prose_dir / "msg_000.txt")
             self.assertEqual(core.kind_of(sample_prose), "doc")
             self.assertEqual(core.kind_of(str(log_dir / "run_000.txt")), "data")
