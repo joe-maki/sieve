@@ -32,6 +32,7 @@ DEFAULTS = {
     "max_bytes": 2_000_000,
     # opt-in Office (.docx/.xlsx/.pptx) and .pdf extraction + indexing (pure stdlib OOXML; optional fitz/pypdf)
     "office_pdf": False,
+    "pdf": True,
     "binary_max_bytes": 15_000_000,
     # opt-in external OCR command hook for image-only PDFs (e.g. ["ocrmypdf_txt", "{path}"] or shell-free string)
     "pdf_ocr_cmd": None,
@@ -174,7 +175,7 @@ SCHEMA = """
   create table if not exists secs(id integer primary key, doc int, crumb text, title text, line int);
   create index if not exists secs_doc on secs(doc);
   create virtual table if not exists fts using fts5(path, crumb, title, body, tokenize='porter unicode61');
-  create table if not exists links(doc int, line int, raw text, target text, ctx text);
+  create table if not exists links(doc int, line int, raw text, target text, ctx text, origin text default 'md');
   create index if not exists links_doc on links(doc);
   create index if not exists links_target on links(target);
   create table if not exists linkdone(doc integer primary key);
@@ -196,6 +197,12 @@ def connect():
         CFG.index.parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(CFG.index, timeout=60)
         c.executescript(SCHEMA)
+        try:
+            cols = {row[1] for row in c.execute("PRAGMA table_info(links)")}
+            if "origin" not in cols:
+                c.execute("ALTER TABLE links ADD COLUMN origin TEXT DEFAULT 'md'")
+        except sqlite3.OperationalError:
+            pass
         return c, True
     except (sqlite3.OperationalError, OSError) as e:
         if CFG.index.exists():
@@ -280,9 +287,12 @@ def _same_file(a, b, sa):
 def candidates(skipped, found=None, skipped_records=None):
     """Documents to index under the roots: (path, stat). With `found` (a dict; the worktrees option on), worktrees
     of repos under the roots are collected into it and their differing documents yielded too."""
+    bin_exts = ()
+    if CFG.data.get("office_pdf"):
+        bin_exts = tuple(office.BINARY_DOC_EXTS if CFG.data.get("pdf", True) else office.OFFICE_EXTS)
     exts = (
         tuple(CFG.data["doc_exts"])
-        + (tuple(office.BINARY_DOC_EXTS) if CFG.data.get("office_pdf") else ())
+        + bin_exts
         + (tuple(office.CSV_EXTS) if (CFG.data.get("csv_max_bytes") or 0) > 0 else ())
     )
     own_dirs, own_files = own_outputs()
@@ -416,11 +426,19 @@ def build(c, full=False, verbose=True, wait=None):
         if c.in_transaction:
             c.commit()
         c.execute("begin immediate")          # the write lock first: `have` below can't go stale under us
-        _build(c, full, verbose)
+        dirty = _build(c, full, verbose)
     except BaseException:
         if c.in_transaction:
             c.rollback()
         raise
+    else:
+        if dirty:
+            try:
+                from . import semantic as SEM
+                if SEM.is_active():
+                    SEM.build(c, full=False, quiet=True)
+            except Exception:
+                pass
     finally:
         if lock:
             lock.close()                      # closing releases the flock
@@ -463,15 +481,16 @@ def _build(c, full, verbose):
                   r.get("img_sha") or "", 1 if r.get("repeated") else 0, r.get("nearby") or "")
                  for r in dmeta["visual_regions"]],
             )
-            vis_cfg = CFG.data.get("visual")
-            if isinstance(vis_cfg, dict) and vis_cfg.get("enabled"):
-                from . import visual as VIS
-                VIS.sync_doc(c, doc, p)
         for crumb, title, line, body in secs:
             sid = c.execute("insert into secs(doc,crumb,title,line) values(?,?,?,?)",
                             (doc, crumb, title, line)).lastrowid
             c.execute("insert into fts(rowid,path,crumb,title,body) values(?,?,?,?,?)",
                       (sid, re.sub(r"[/_.\-]", " ", p.replace(HOME, "")), crumb, title, body))
+        if dmeta.get("visual_regions"):
+            vis_cfg = CFG.data.get("visual")
+            if isinstance(vis_cfg, dict) and vis_cfg.get("enabled"):
+                from . import visual as VIS
+                VIS.sync_doc(c, doc, p)
         if ext not in office.BINARY_DOC_EXTS and ext not in office.CSV_EXTS:
             add_links(c, doc, p, text)
         else:
@@ -493,8 +512,11 @@ def _build(c, full, verbose):
         if full or changed or gone or backfill or not (row and row[0] == "1"):
             sync_id_links(c)
             c.execute("insert or replace into index_meta(key,val) values('id_links_built','1')")
-    elif full:
-        c.execute("delete from index_meta where key='id_links_built'")
+    else:
+        row = c.execute("select val from index_meta where key='id_links_built'").fetchone()
+        if full or (row and row[0] == "1"):
+            c.execute("delete from links where origin='id'")
+            c.execute("delete from index_meta where key='id_links_built'")
     c.commit()
     if verbose or changed or gone or backfill:
         n = c.execute("select count(*) from docs").fetchone()[0]
@@ -503,6 +525,7 @@ def _build(c, full, verbose):
               file=sys.stderr)
     if verbose and skipped:
         print("[index] skipped:", dict(skipped), file=sys.stderr)
+    return bool(full or changed or gone)
 
 
 def refresh(c, writable):
@@ -546,6 +569,7 @@ def sync_id_links(c):
     (e.g. `INC-2026-0530`, `POL-FIN-003`, `ACCT-102740`) to their owning doc, then links prose mentions
     (skipping YAML frontmatter) into the standard `links` table.
     """
+    c.execute("delete from links where origin='id'")
     claims = collections.defaultdict(set)
     doc_paths = dict(c.execute("select id, path from docs"))
     for did, doc_id in c.execute("select doc, doc_id from doc_meta where doc_id is not null and doc_id<>''"):
@@ -601,7 +625,7 @@ def sync_id_links(c):
                     existing.add((did, tgt))
                     new_rows.append((did, ln_no, raw, tgt, line.strip()[:300]))
     if new_rows:
-        c.executemany("insert into links(doc,line,raw,target,ctx) values(?,?,?,?,?)", new_rows)
+        c.executemany("insert into links(doc,line,raw,target,ctx,origin) values(?,?,?,?,?,'id')", new_rows)
     return len(new_rows)
 
 
@@ -1248,6 +1272,27 @@ def rank(c, query, within="", since=None, all_terms=False, hydrate_top=50):
     return out, capped
 
 
+def _is_structured_only_queries(queries):
+    """True when every non-operator token in `queries` is a structured ID, code, exact literal, or negation."""
+    tokens = []
+    for q in queries:
+        for tok in re.findall(r'-?"[^"]+"|[^\s()|]+', q or ""):
+            if tok.lower() in ("and", "or", "not"):
+                continue
+            tokens.append(tok)
+    if not tokens:
+        return False
+    for tok in tokens:
+        if _RARE_ID_RE.search(tok):
+            continue
+        if tok.startswith('"') or tok.startswith("-"):
+            continue
+        if "_" in tok or any(ch.isdigit() for ch in tok):
+            continue
+        return False
+    return True
+
+
 def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30, semantic=True):
     """Several wordings of one question, fused by reciprocal rank: score = sum of mult / (RRF_K + rank).
     A document several wordings agree on beats one that a single wording ranks high; data files are
@@ -1256,7 +1301,8 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     `alpha * dense_rrf` over prose docs.
     Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
     """
-    score, best, hit_by, capped = collections.Counter(), {}, collections.defaultdict(list), False
+    score, raw_lex, rare_bonus = collections.Counter(), collections.Counter(), collections.Counter()
+    best, hit_by, capped = {}, collections.defaultdict(list), False
     stale_mult = float(CFG.data.get("stale_demote", 1.0))
     stale_paths = set()
     if stale_mult != 1.0:
@@ -1275,7 +1321,9 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
             mult = DATA_DEMOTE if (demote and kind_of(path) == "data") else 1.0
             if path in stale_paths:
                 mult *= stale_mult
-            score[path] += mult / (RRF_K + r)
+            rrf = 1.0 / (RRF_K + r)
+            raw_lex[path] += rrf
+            score[path] += mult * rrf
             hit_by[path].append((qi, r))
             if path not in best or r < best[path][0]:
                 best[path] = (r, mt, n, did, ss, used_q)
@@ -1289,28 +1337,57 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
             id_ranked, _, _ = _rank_raw(c, id_q, within, since, all_terms=False)
             if 1 <= len(id_ranked) <= rare_cap:
                 for r, (path, mt, n, did, ss) in enumerate(id_ranked, 1):
+                    rrf = 1.0 / (RRF_K + r)
+                    rare_bonus[path] += rrf
                     mult = stale_mult if path in stale_paths else 1.0
-                    score[path] += mult / (RRF_K + r)
+                    score[path] += mult * rrf
                     if path not in best or r < best[path][0]:
                         best[path] = (r, mt, n, did, ss, id_q)
+    # Zero-lexical structured-ID/code guard: suppress dense-only injection on absent IDs/literals.
+    if not score and _is_structured_only_queries(queries):
+        return [], capped
     # Optional decoupled local semantic RRF fusion (prose-only doc embeddings).
     if semantic and not all_terms:
         from . import semantic as SEM
         if SEM.is_active():
-            alpha = SEM.config()["alpha"]
+            sem_cfg = SEM.config()
+            alpha = sem_cfg["alpha"]
+            min_cos = float(sem_cfg.get("min_cos", 0.25))
             den = SEM.rank_queries(queries, within=within, since=since, k=RRF_K)
             if den:
-                # Re-score lexical list by rank in RRF(k=RRF_K) plus alpha * dense rank RRF(k=RRF_K)
-                lex_top = [p for p, _ in score.most_common(400)]
+                # Re-score lexical list from raw (un-demoted) lexical ranks, fuse alpha * dense RRF,
+                # then apply stale_mult and DATA_DEMOTE post-fusion while preserving rare_bonus.
+                lex_top = [p for p, _ in raw_lex.most_common(400)]
+                lex_rrf = {p: 1.0 / (RRF_K + r) for r, p in enumerate(lex_top, 1)}
+                den_rrf = {}
+                den_cos = {}
+                for r, item in enumerate(den[:400], 1):
+                    if len(item) >= 3:
+                        p, _ds, mc = item[0], item[1], item[2]
+                        den_cos[p] = float(mc)
+                    else:
+                        p, _ds = item[0], item[1]
+                    den_rrf[p] = alpha / (RRF_K + r)
+                demote_all = not wants_data(queries)
                 fused = collections.Counter()
-                for r, p in enumerate(lex_top, 1):
-                    fused[p] += 1.0 / (RRF_K + r)
-                for r, (p, _ds) in enumerate(den[:400], 1):
-                    fused[p] += alpha / (RRF_K + r)
+                for p in set(lex_rrf) | set(den_rrf):
+                    if p not in best and p in den_cos and den_cos[p] < min_cos:
+                        continue
+                    s_mult = stale_mult if p in stale_paths else 1.0
+                    mult = s_mult
+                    if demote_all and kind_of(p) == "data" and p not in rare_bonus:
+                        mult *= DATA_DEMOTE
+                    rb = rare_bonus.get(p, 0.0) * s_mult
+                    fused[p] = (lex_rrf.get(p, 0.0) + den_rrf.get(p, 0.0)) * mult + rb
                 # Preserve lexical tail beyond top 400
                 for p, sc in score.items():
                     if p not in fused:
                         fused[p] = sc * 1e-6
+                # Preserve rare_bonus docs outside top 400 lex_top and dense list
+                for p, rb_raw in rare_bonus.items():
+                    if p not in lex_rrf and p not in den_rrf:
+                        s_mult = stale_mult if p in stale_paths else 1.0
+                        fused[p] = score.get(p, 0.0) * 1e-6 + rb_raw * s_mult
                 score = fused
     ordered = score.most_common()
     limit = len(ordered) if hydrate_top is None else max(0, int(hydrate_top))

@@ -61,7 +61,7 @@ STOP = set("a an and are as at be but by can do does for from has have how i in 
 
 def store_path():
     v = core.CFG.data.get("routes_store")
-    return Path(os.path.expanduser(v)) if v else core.DEFAULT_INDEX.parent / "routes.jsonl"
+    return Path(os.path.expanduser(v)) if v else Path(core.CFG.index).parent / "routes.jsonl"
 
 
 def cursor_path(sp=None):
@@ -903,7 +903,26 @@ def _show_enabled():
     return os.path.normpath(str(core.CFG.path)) == os.path.normpath(str(core.CONFIG_PATH))
 
 
-def block(wordings, shown_paths, n=BLOCK, min_finds=5):
+def _doc_eff_ts(ap, conn=None):
+    """Effective timestamp for a candidate route doc: doc_meta.doc_date, else docs.mtime, else os.stat."""
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "select d.mtime, m.doc_date from docs d left join doc_meta m on m.doc=d.id where d.path=?",
+                (ap,),
+            ).fetchone()
+            if row:
+                mt, dd = row
+                return float(dd) if dd else float(mt)
+        except sqlite3.Error:
+            pass
+    try:
+        return os.stat(ap).st_mtime
+    except OSError:
+        return 0.0
+
+
+def block(wordings, shown_paths, n=BLOCK, min_finds=30, within=None, since_ts=None, since=None, conn=None):
     """Separate `PAST ROUTES` block for `sieve find`, using the gate-winning `fts-idf` matcher.
 
     Never mutates or merges into `find`'s main ranking. Returns `(lines, picked_abs_paths)`.
@@ -929,6 +948,17 @@ def block(wordings, shown_paths, n=BLOCK, min_finds=5):
     finds, sessions_of = _ROUTE_CACHE[ck]
     if len(finds) < min_finds:
         return [], []
+
+    eff_since_ts = None
+    if since_ts is not None:
+        eff_since_ts = float(since_ts)
+    elif since:
+        try:
+            d_obj = datetime.date.fromisoformat(str(since)[:10])
+            eff_since_ts = datetime.datetime.combine(d_obj, datetime.time()).timestamp()
+        except ValueError:
+            eff_since_ts = None
+    within_low = str(within).lower() if within else ""
 
     live = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     other = [(i, f) for i, f in enumerate(finds) if not live or f["session"] != live]
@@ -967,6 +997,10 @@ def block(wordings, shown_paths, n=BLOCK, min_finds=5):
     for d, _ in sorted(m2.items(), key=lambda kv: (-kv[1], kv[0])):
         ap = os.path.normpath(untilde(d))
         if ap in shown_norm or not os.path.exists(ap):
+            continue
+        if within_low and within_low not in ap.lower():
+            continue
+        if eff_since_ts is not None and _doc_eff_ts(ap, conn=conn) < eff_since_ts:
             continue
         picked.append((d, similar_cnt[d]))
         abs_out.append(ap)

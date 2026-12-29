@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -52,6 +53,8 @@ _FOOTNOTE_CUE_RE = re.compile(
     re.I,
 )
 _ARTIFACT_RE = re.compile(r"(?:<picture>|<flow_chart>|\btcpdf\b)", re.I)
+_CAPTION_RE = re.compile(r"^(?:fig(?:ure)?|table|chart|exhibit|slide|source|note)\b", re.I)
+_VISUAL_STUB_ANY_RE = re.compile(r"\[visual:\s*\d+\s+unextracted graphic\(s\)\s+on\s+p\.\s*(\d+)\b[^\n]*\]")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 
 
@@ -161,50 +164,40 @@ def _sub_env() -> dict:
 
 
 def _context_around(page, bbox, max_chars: int = 600) -> str:
-    """Gather nearby caption + surrounding text blocks above/below bbox (up to max_chars)."""
+    """Gather nearby caption + surrounding text blocks around bbox (Contract A: 130 pt / 600 chars)."""
     try:
         blocks = page.get_text("blocks")
     except Exception:
         return ""
-    x0, y0, x1, y1 = bbox
-    nearby_lead = office._pdf_nearby_text(blocks, bbox)
+    x0, y0, x1, y1 = [round(float(v), 1) for v in bbox]
     items = []
-    for blk in blocks:
-        if len(blk) < 7 or blk[6] != 0:
+    for b in blocks:
+        if (b[6] if len(b) > 6 else 0) != 0:
             continue
-        bx0, by0, bx1, by1, btxt = blk[0], blk[1], blk[2], blk[3], blk[4]
-        txt = " ".join(str(btxt or "").split())
+        txt = " ".join(str(b[4]).split()).strip()
         if not txt:
             continue
-        if bx1 < x0 - 40 or bx0 > x1 + 40:
-            continue
-        if by1 <= y0:
-            dist = y0 - by1
-        elif by0 >= y1:
-            dist = by0 - y1
-        else:
-            dist = 0.0
+        bx0, by0, bx1, by1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        dx = max(0.0, bx0 - x1, x0 - bx1)
+        dy = max(0.0, by0 - y1, y0 - by1)
+        dist = math.hypot(dx, dy)
         if dist <= 130.0:
-            items.append((dist, by0, txt))
-    items.sort(key=lambda t: (t[0], t[1]))
+            items.append((0 if _CAPTION_RE.search(txt) else 1, round(dist, 1), round(by0, 1), txt))
+    items.sort(key=lambda t: (t[0], t[1], t[2]))
     parts = []
     seen = set()
-    if nearby_lead:
-        parts.append(nearby_lead)
-        seen.add(nearby_lead)
-    for _d, _y, txt in items:
+    for _cap, _d, _y, txt in items:
         if txt in seen:
             continue
         seen.add(txt)
         parts.append(txt)
-        if sum(len(x) for x in parts) >= max_chars:
-            break
     return "\n".join(parts)[:max_chars].strip()
 
 
 def crop_region(pdf_path: str | Path, page_num: int, bbox: list[float],
                 dpi: int = 200, pad: float = 12.0, max_side: int = 1024) -> tuple[bytes, str, str, str]:
     """Render a padded PNG crop of (page_num, bbox), capped to max_side px on the long edge.
+    Computes crop_sha on unscaled pix.samples before thumbnail downscaling (Contract A).
     Returns (png_bytes, crop_sha, context_text, context_sha)."""
     import fitz  # type: ignore
     from PIL import Image
@@ -213,24 +206,24 @@ def crop_region(pdf_path: str | Path, page_num: int, bbox: list[float],
     try:
         page = doc[int(page_num) - 1]
         pr = page.rect
-        x0, y0, x1, y1 = (float(v) for v in bbox)
+        x0, y0, x1, y1 = [round(float(v), 1) for v in bbox]
         clip = fitz.Rect(
             max(pr.x0, x0 - pad),
             max(pr.y0, y0 - pad),
             min(pr.x1, x1 + pad),
             min(pr.y1, y1 + pad),
         )
-        pix = page.get_pixmap(dpi=dpi, clip=clip, alpha=False)
+        pix = page.get_pixmap(dpi=int(dpi), clip=clip, alpha=False)
+        crop_sha = hashlib.sha256(pix.samples).hexdigest()[:16]
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         if max_side and max(img.width, img.height) > max_side:
             resample = getattr(Image, "Resampling", Image).LANCZOS
             img.thumbnail((max_side, max_side), resample)
-        crop_sha = hashlib.sha256(img.tobytes()).hexdigest()[:16]
         buf = io.BytesIO()
         img.save(buf, format="PNG")
-        ctx = _context_around(page, bbox)
+        ctx = _context_around(page, (x0, y0, x1, y1))
         ctx_norm = " ".join(ctx.split()).strip()
-        ctx_sha = hashlib.sha256(ctx_norm.encode("utf-8")).hexdigest()[:16]
+        ctx_sha = hashlib.sha256(ctx_norm.encode("utf-8")).hexdigest()[:16] if ctx_norm else ""
         return buf.getvalue(), crop_sha, ctx, ctx_sha
     finally:
         doc.close()
@@ -442,6 +435,30 @@ def _format_derived_body(entry: dict) -> str:
     return "\n".join(parts)
 
 
+def _strip_visual_stubs(body: str, covered_pages: set[int]) -> str:
+    """Strip `[visual: N unextracted graphic(s) on p. P ...]` markers for pages covered by manifest.json."""
+    if not body or "[visual:" not in body or not covered_pages:
+        return body
+    changed = False
+    out_lines = []
+    for ln in body.splitlines():
+        if "[visual:" in ln:
+            def _repl(m):
+                nonlocal changed
+                if int(m.group(1)) in covered_pages:
+                    changed = True
+                    return ""
+                return m.group(0)
+            new_ln = _VISUAL_STUB_ANY_RE.sub(_repl, ln).rstrip()
+            if new_ln or not ln.strip():
+                out_lines.append(new_ln)
+        else:
+            out_lines.append(ln)
+    if not changed:
+        return body
+    return "\n".join(out_lines).strip()
+
+
 def sync_doc(conn, doc_id: int, pdf_path: str) -> int:
     """Replace derived visual sections for one indexed PDF using its content-addressed cache if valid."""
     conn.execute("delete from fts where rowid in (select id from secs where doc=? and crumb=?)", (doc_id, DERIVED_CRUMB))
@@ -453,9 +470,20 @@ def sync_doc(conn, doc_id: int, pdf_path: str) -> int:
     manifest = _load_valid_manifest(pdf_path, fsha)
     if not manifest:
         return 0
+    regions = manifest.get("regions") or []
+    covered_pages = {int(rec.get("page") or 1) for rec in regions}
+    if covered_pages:
+        native_rows = conn.execute(
+            "select s.id, f.body from secs s join fts f on f.rowid=s.id where s.doc=? and s.crumb<>?",
+            (doc_id, DERIVED_CRUMB),
+        ).fetchall()
+        for n_sid, n_body in native_rows:
+            cleaned = _strip_visual_stubs(n_body or "", covered_pages)
+            if cleaned != (n_body or ""):
+                conn.execute("update fts set body=? where rowid=?", (cleaned, n_sid))
     inserted = 0
     path_toks = re.sub(r"[/_.\-]", " ", pdf_path.replace(core.HOME, ""))
-    for rec in manifest.get("regions") or []:
+    for rec in regions:
         if rec.get("decorative"):
             continue
         if rec.get("abstained") and not rec.get("search_summary") and not rec.get("extracted_markdown"):
@@ -614,14 +642,19 @@ def build(conn, full: bool = False, limit: int | None = None,
 
     cache_hits = 0
     jobs = []
-    manifests_to_write = {}  # (did, p, fsha) -> [entries_or_pending_idx]
+    manifests_to_write = {}  # (did, p, fsha) -> (prior_by_id, updated_by_id)
     for (did, p), regs in by_doc.items():
         if not os.path.isfile(p):
             continue
         fsha = file_sha256(p)
         doc_dir = cache_root() / fsha
         doc_dir.mkdir(parents=True, exist_ok=True)
-        existing = []
+        prior_manifest = _load_valid_manifest(p, fsha)
+        prior_by_id = {
+            (int(r.get("page") or 1), int(r.get("region_idx") or 1)): r
+            for r in ((prior_manifest or {}).get("regions") or [])
+        }
+        updated_by_id = {}
         for pg, ridx, kind, bbox, _nearby in regs[:cfg["max_regions_per_pdf"]]:
             if limit is not None and len(jobs) >= limit:
                 break
@@ -633,6 +666,7 @@ def build(conn, full: bool = False, limit: int | None = None,
             json_path = doc_dir / f"{stem}.json"
             if not png_path.is_file():
                 png_path.write_bytes(png_bytes)
+            key = (int(pg), int(ridx))
             if not full and json_path.is_file():
                 try:
                     cached = json.loads(json_path.read_text(encoding="utf-8"))
@@ -644,7 +678,7 @@ def build(conn, full: bool = False, limit: int | None = None,
                         and cached.get("escalate_model", "") == cfg["escalate_model"]
                         and cached.get("extractor_version") == EXTRACTOR_VERSION
                     ):
-                        existing.append(cached)
+                        updated_by_id[key] = cached
                         cache_hits += 1
                         continue
                 except (OSError, ValueError):
@@ -664,9 +698,10 @@ def build(conn, full: bool = False, limit: int | None = None,
                 "json_path": str(json_path),
                 "prompt": extract_prompt(ctx_text, model_id=cfg["model"], source_kind=kind),
             }
-            existing.append(("__JOB__", len(jobs)))
+            updated_by_id[key] = ("__JOB__", len(jobs))
             jobs.append(job)
-        manifests_to_write[(did, p, fsha)] = existing
+        if updated_by_id:
+            manifests_to_write[(did, p, fsha)] = (prior_by_id, updated_by_id)
 
     # Pass 1: fast pass across all uncached jobs
     results = []
@@ -771,14 +806,15 @@ def build(conn, full: bool = False, limit: int | None = None,
         final_entries_by_job[(job["file_sha"], job["page"], job["region_idx"])] = entry
 
     touched_paths = []
-    for (did, p, fsha), items in manifests_to_write.items():
-        merged = []
-        for it in items:
+    for (did, p, fsha), (prior_by_id, updated_by_id) in manifests_to_write.items():
+        merged_by_id = dict(prior_by_id)
+        for key, it in updated_by_id.items():
             if isinstance(it, tuple) and it[0] == "__JOB__":
                 j = jobs[it[1]]
-                merged.append(final_entries_by_job[(j["file_sha"], j["page"], j["region_idx"])])
+                merged_by_id[key] = final_entries_by_job[(j["file_sha"], j["page"], j["region_idx"])]
             else:
-                merged.append(it)
+                merged_by_id[key] = it
+        merged = [merged_by_id[k] for k in sorted(merged_by_id)]
         if merged:
             mp = _manifest_path(fsha)
             mp.write_text(json.dumps({

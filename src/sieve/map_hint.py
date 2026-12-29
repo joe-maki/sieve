@@ -347,13 +347,19 @@ def ppr_expand_units(mg, seed_weights, k=6, alpha=0.15, damp=0.75, iters=40):
         gp = glob_pr.get(q, 0.0)
         if gp > 0:
             scores[q] = sp / (gp ** damp)
+    same_line_targets = set()
+    code_targets = set()
     for t in seed_weights:
         for nbrs in (mg.out.get(t, ()), mg.inn.get(t, ())):
             for q, _w, rels, _d, em in nbrs:
                 if q in seed_weights or q not in scores:
                     continue
                 if em.get("provenance") == "RECORDED" or em.get("override"):
-                    scores[q] *= 1.5
+                    same_line_targets.add(q)
                 elif rels & CODE_RELS:
-                    scores[q] *= 1.25
+                    code_targets.add(q)
+    for q in same_line_targets:
+        scores[q] *= 1.5
+    for q in code_targets - same_line_targets:
+        scores[q] *= 1.25
     return [q for q, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]

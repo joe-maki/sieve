@@ -5,7 +5,7 @@ Stores fp16 doc-level embeddings for prose documents beside the SQLite index (`s
 via `model2vec`, CPU-only, ~12 MB fp16 for ~11.6k docs, ~9 s full build, <1 ms/query encode).
 
 Config (`"semantic"` in `~/.config/sieve/config.json`):
-  {"enabled": true, "model": "minishlab/potion-retrieval-32M", "alpha": 0.35, "venv": ""}
+  {"enabled": true, "model": "minishlab/potion-retrieval-32M", "alpha": 0.35, "min_cos": 0.25, "venv": ""}
 
 Test / non-default configs default to disabled unless `"semantic"` is explicitly set.
 When disabled, missing, or broken, `sieve find` falls back silently to pure lexical BM25.
@@ -26,8 +26,16 @@ from . import core
 
 DEFAULT_MODEL = "minishlab/potion-retrieval-32M"
 DEFAULT_ALPHA = 0.35
+DEFAULT_MIN_COS = 0.25
 DEFAULT_VENV = "~/.cache/sieve/semantic-venv"
 ALT_VENV = "~/.cache/sieve-dense-venv"
+DEFAULTS = {
+    "enabled": False,
+    "model": DEFAULT_MODEL,
+    "alpha": DEFAULT_ALPHA,
+    "min_cos": DEFAULT_MIN_COS,
+    "venv": "",
+}
 LOCAL_MODEL_DIRS = {
     "minishlab/potion-retrieval-32M": "~/.cache/sieve/potion",
     "minishlab/potion-base-8M": "~/.cache/sieve/potion-base8",
@@ -52,10 +60,16 @@ def config():
         alpha = max(0.0, float(alpha))
     except (TypeError, ValueError):
         alpha = DEFAULT_ALPHA
+    min_cos = raw.get("min_cos", DEFAULT_MIN_COS)
+    try:
+        min_cos = max(-1.0, min(1.0, float(min_cos)))
+    except (TypeError, ValueError):
+        min_cos = DEFAULT_MIN_COS
     return {
         "enabled": bool(raw.get("enabled", False)),
         "model": str(raw.get("model") or DEFAULT_MODEL),
         "alpha": alpha,
+        "min_cos": min_cos,
         "venv": str(raw.get("venv") or ""),
     }
 
@@ -221,8 +235,10 @@ def encode_texts(texts, model_id=None, cfg=None):
             pass
 
 
-def build(conn, full=False, show=print):
+def build(conn, full=False, show=print, quiet=False):
     """Build or incrementally update the prose-only doc-level semantic sidecar."""
+    if quiet:
+        show = lambda *_: None  # noqa: E731
     t0 = time.time()
     cfg = config()
     npy_p, meta_p = sidecar_paths()
@@ -349,10 +365,14 @@ def build(conn, full=False, show=print):
             "size_mb": round(sz_mb, 2), "build_s": round(dt, 2)}
 
 
-def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=400, k=core.RRF_K):
+def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=400, k=core.RRF_K, min_cos=None):
     import numpy as np
     from model2vec import StaticModel
     import datetime
+
+    if min_cos is None:
+        min_cos = DEFAULT_MIN_COS
+    min_cos = float(min_cos)
 
     st = os.stat(npy_p)
     ck = (str(npy_p), st.st_mtime)
@@ -374,7 +394,11 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
     qvs = np.asarray(m.encode(clean_qs), dtype=np.float32)
     if qvs.ndim == 1:
         qvs = qvs.reshape(1, -1)
-    qvs /= np.maximum(np.linalg.norm(qvs, axis=1, keepdims=True), 1e-9)
+    norms = np.linalg.norm(qvs, axis=1, keepdims=True)
+    valid = norms.reshape(-1) >= 1e-8
+    if not np.any(valid):
+        return []
+    qvs = qvs[valid] / norms[valid]
 
     w_low = within.lower() if within else ""
     allowed = None
@@ -388,6 +412,7 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
 
     sub_vecs = vecs[allowed] if allowed is not None else vecs
     sc = collections.Counter()
+    max_cos = {}
     for qv in qvs:
         sims = sub_vecs @ qv
         n_pick = min(max(top_m * 2, 200), len(sims))
@@ -398,25 +423,31 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
         seen_sha = {}
         ordered = []
         for local_j in idx:
+            sim = float(sims[local_j])
+            if sim < min_cos:
+                break
             j = int(allowed[local_j]) if allowed is not None else int(local_j)
             _did, p, sha, _mt = docs[j]
             if sha in seen_sha:
                 prev_pos, prev_p = seen_sha[sha]
                 if core._is_archive_path(prev_p) and not core._is_archive_path(p):
                     seen_sha[sha] = (prev_pos, p)
-                    ordered[prev_pos] = p
+                    ordered[prev_pos] = (p, sim)
                 continue
             seen_sha[sha] = (len(ordered), p)
-            ordered.append(p)
+            ordered.append((p, sim))
             if len(ordered) >= top_m:
                 break
-        for r, p in enumerate(ordered, 1):
+        for r, (p, sim) in enumerate(ordered, 1):
             sc[p] += 1.0 / (k + r)
-    return sc.most_common()
+            prev = max_cos.get(p)
+            if prev is None or sim > prev:
+                max_cos[p] = sim
+    return [(p, float(s), float(max_cos[p])) for p, s in sc.most_common() if max_cos.get(p, -1.0) >= min_cos]
 
 
 def rank_queries(queries, within="", since=None, top_m=400, k=core.RRF_K):
-    """Return `[(path, dense_rrf_score), ...]` or `[]` silently when unavailable or disabled."""
+    """Return `[(path, dense_rrf_score, max_cos), ...]` (or 2-tuples from older callers) or `[]` silently."""
     if not queries:
         return []
     cfg = config()
@@ -427,13 +458,15 @@ def rank_queries(queries, within="", since=None, top_m=400, k=core.RRF_K):
         return []
     try:
         if _inproc_ok():
-            return _rank_inproc(queries, npy_p, meta_p, cfg["model"], within, since, top_m, k)
+            return _rank_inproc(queries, npy_p, meta_p, cfg["model"], within, since, top_m, k,
+                                min_cos=cfg["min_cos"])
         vpy = _venv_python(cfg)
         if not vpy:
             return []
         payload = json.dumps({
             "npy": str(npy_p), "meta": str(meta_p), "model": _resolve_model(cfg["model"]),
             "queries": list(queries), "within": within, "since": since, "top_m": top_m, "k": k,
+            "min_cos": cfg["min_cos"],
         })
         proc = subprocess.run(
             [vpy, "-m", "sieve.semantic", "_rank"],
@@ -442,7 +475,8 @@ def rank_queries(queries, within="", since=None, top_m=400, k=core.RRF_K):
         if proc.returncode != 0:
             return []
         rows = json.loads(proc.stdout)
-        return [(p, float(s)) for p, s in rows]
+        return [(item[0], float(item[1]), float(item[2])) if len(item) >= 3 else (item[0], float(item[1]))
+                for item in rows]
     except Exception:
         return []
 
@@ -623,6 +657,7 @@ def _cli_helper(argv):
         rows = _rank_inproc(
             req["queries"], Path(req["npy"]), Path(req["meta"]), req["model"],
             req.get("within", ""), req.get("since"), int(req.get("top_m", 400)), int(req.get("k", core.RRF_K)),
+            min_cos=float(req.get("min_cos", DEFAULT_MIN_COS)),
         )
         print(json.dumps(rows))
         return 0

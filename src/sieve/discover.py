@@ -175,10 +175,11 @@ def save_state(cfg, state):
 @contextmanager
 def _lock(cfg, wait=5.0):
     p = state_path(cfg)
+    lp = str(p) + ".lock"
     fh = None
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(str(p) + ".lock", "a")
+        fh = open(lp, "a")
     except OSError:
         yield False
         return
@@ -192,7 +193,7 @@ def _lock(cfg, wait=5.0):
                 break
             except OSError:
                 if time.time() >= deadline:
-                    break
+                    raise RuntimeError(f"discover lock busy: {lp}")
                 time.sleep(0.05)
         yield locked
     finally:

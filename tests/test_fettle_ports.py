@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from sieve import cli, core, routes, scan, wide  # noqa: E402
@@ -187,40 +188,41 @@ class StateAwareDoctorTests(unittest.TestCase):
             core.HOME = t
             core.reload(cfgp)
             try:
-                c, _ = core.connect()
-                core.build(c, verbose=False)
-                c.close()
+                with mock.patch.dict(os.environ, {"HOME": t}), mock.patch.object(Path, "home", return_value=Path(t)):
+                    c, _ = core.connect()
+                    core.build(c, verbose=False)
+                    c.close()
 
-                # Write a fresh cursor so routes stays clean.
-                cp = routes.cursor_path(routes.store_path())
-                cp.write_text(json.dumps({"files": {}, "ts": datetime.datetime.now().isoformat(timespec="seconds")}))
+                    # Write a fresh cursor so routes stays clean.
+                    cp = routes.cursor_path(routes.store_path())
+                    cp.write_text(json.dumps({"files": {}, "ts": datetime.datetime.now().isoformat(timespec="seconds")}))
 
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    rc = cli.main(["doctor"])
-                out = buf.getvalue()
-                self.assertEqual(rc, 0, out)
-                self.assertIn("sqlite: ok (2 docs", out)
-                self.assertIn("100.0% resolved", out)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli.main(["doctor"])
+                    out = buf.getvalue()
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("sqlite: ok (2 docs", out)
+                    self.assertIn("100.0% resolved", out)
 
-                # Now degrade state: stale routes cursor (>7d), broken links, and FTS mismatch.
-                old_ts = (datetime.datetime.now() - datetime.timedelta(days=12)).isoformat(timespec="seconds")
-                cp.write_text(json.dumps({"files": {}, "ts": old_ts}))
-                _write(r, "broken.md", "# Broken\nSee [m1](./miss1.md) [m2](./miss2.md) [m3](./miss3.md).\n")
-                c, _ = core.connect()
-                core.build(c, verbose=False)
-                c.execute("delete from fts where rowid = (select min(id) from secs)")
-                c.commit()
-                c.close()
+                    # Now degrade state: stale routes cursor (>7d), broken links, and FTS mismatch.
+                    old_ts = (datetime.datetime.now() - datetime.timedelta(days=12)).isoformat(timespec="seconds")
+                    cp.write_text(json.dumps({"files": {}, "ts": old_ts}))
+                    _write(r, "broken.md", "# Broken\nSee [m1](./miss1.md) [m2](./miss2.md) [m3](./miss3.md).\n")
+                    c, _ = core.connect()
+                    core.build(c, verbose=False)
+                    c.execute("delete from fts where rowid = (select min(id) from secs)")
+                    c.commit()
+                    c.close()
 
-                buf2 = io.StringIO()
-                with contextlib.redirect_stdout(buf2):
-                    rc2 = cli.main(["doctor"])
-                out2 = buf2.getvalue()
-                self.assertEqual(rc2, 1, out2)
-                self.assertIn("⚑ sqlite:", out2)
-                self.assertIn("⚑ links:", out2)
-                self.assertIn("⚑ routes:", out2)
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2):
+                        rc2 = cli.main(["doctor"])
+                    out2 = buf2.getvalue()
+                    self.assertEqual(rc2, 1, out2)
+                    self.assertIn("⚑ sqlite:", out2)
+                    self.assertIn("⚑ links:", out2)
+                    self.assertIn("⚑ routes:", out2)
             finally:
                 core.CFG, core.HOME = old_cfg, old_home
 

@@ -25,10 +25,10 @@ through every choice interactively with `scribe`'s [configurator.html](https://g
 
 | Tier | What it adds | How to enable / install | Approx. disk |
 |---|---|---|---|
-| **0. Core (default)** | Pure-stdlib search, lineage, `stale`, `wide`, `gaps`, OOXML (`.docx`/`.xlsx`/`.pptx`, incl. embedded charts/SmartArt/xlsx) | `pipx install git+https://github.com/joe-maki/sieve` | `< 1 MB` |
-| **1. PDF text only** | Native PDF text layer (`pypdf` fallback) | `pip install "sieve-docs[pdf-lite]"` | `~1 MB` |
-| **2. PDF text + visual inventory** | Fast PDF text + per-page raster/vector graphic detection (`⚑ N unextracted visual(s)`) + `scribe` region-pinned visual cites | `pip install "sieve-docs[pdf]"` (or `scribe-records[visual]`) | `~130–200 MB` |
-| **3. Local semantic sidecar** | `potion-retrieval-32M` hybrid embeddings (CPU, `<1 ms/query`) in isolated `~/.cache/sieve/semantic-venv` | `sieve semantic setup` (or `sieve-docs[semantic]`) | `~200 MB` |
+| **0. Core (default)** | Pure-stdlib search, lineage, `stale`, `wide`, `gaps`; optional OOXML (`.docx`/`.xlsx`/`.pptx`, incl. embedded charts/SmartArt/xlsx) when `"office_pdf": true` (and `"pdf": false` to skip PDFs) is set in `config.json` | `pipx install git+https://github.com/joe-maki/sieve` | `< 1 MB` |
+| **1. PDF text only** | Native PDF text layer (`pypdf` fallback; requires `"office_pdf": true`, `"pdf"` defaults to `true`) | `pipx inject sieve-docs "pypdf>=4.0"` *(from a clone: `pip install ".[pdf-lite]"`)*. | `~1 MB` |
+| **2. PDF text + visual inventory** | Fast PDF text + per-page raster/vector graphic detection (`⚑ N unextracted visual(s)`) + `scribe` region-pinned visual cites | `pipx inject sieve-docs "pymupdf>=1.24" "pillow>=10.0"` *(and `pipx inject scribe-records "pymupdf>=1.24" "pillow>=10.0"` for `scribe`; from a clone: `pip install ".[pdf]"`)*. | `~130–200 MB` |
+| **3. Local semantic sidecar** | `potion-retrieval-32M` hybrid embeddings (CPU, `<1 ms/query`) in isolated `~/.cache/sieve/semantic-venv` | `sieve semantic setup` *(or `pipx inject sieve-docs "model2vec>=0.3" "numpy>=1.24"`; from a clone: `pip install ".[semantic]"`)*. | `~200 MB` |
 | **4. Visual extraction sidecar** | Two-speed local extraction: fast `granite-docling-258M-mlx` (~5s/crop) → auto-escalation to `Qwen3-VL-2B-Instruct-4bit` (~20–30s/crop) in isolated `~/.cache/sieve/visual-venv`, **or zero Python deps** via `"backend": "cmd"` (Ollama / `llama.cpp` / API CLI) | `sieve visual setup` *(MLX on Apple Silicon drops `torch`)* | `~2.5 GB` weights + venv (`0` if `cmd`) |
 
 ---

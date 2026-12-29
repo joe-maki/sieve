@@ -71,9 +71,10 @@ def _mark(what):
 
 
 def _docs_under(c, unit):
-    pref = unit.rstrip("/") + "/"
+    u = unit.rstrip("/")
+    pref = u + "/"
     return [(p, mt) for p, mt in c.execute(
-        "select path, mtime from docs where path >= ? and path < ?", (pref, unit.rstrip("/") + "0")
+        "select path, mtime from docs where path = ? or (path >= ? and path < ?)", (u, pref, u + "0")
     ) if core.kind_of(p) == "doc"]
 
 

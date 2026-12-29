@@ -579,11 +579,13 @@ class Routes(unittest.TestCase):
         core.CFG.data["routes_show"] = True
         routes._ROUTE_CACHE.clear()
         try:
-            lines, paths = routes.block(["widget speed benchmark"], [self.A])
+            # Default min_finds=30 suppresses a 6-find history
+            self.assertEqual(routes.block(["widget speed benchmark"], [self.A]), ([], []))
+            lines, paths = routes.block(["widget speed benchmark"], [self.A], min_finds=5)
             self.assertTrue(lines and "PAST ROUTES" in lines[0])
             self.assertEqual(paths, [os.path.normpath(self.B)])
             # Already shown doc is excluded
-            lines2, paths2 = routes.block(["widget speed benchmark"], [self.A, self.B])
+            lines2, paths2 = routes.block(["widget speed benchmark"], [self.A, self.B], min_finds=5)
             self.assertEqual((lines2, paths2), ([], []))
         finally:
             core.CFG.data.pop("routes_show", None)

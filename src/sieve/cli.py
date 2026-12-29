@@ -147,6 +147,10 @@ HUB_MIN = 8            # cited by at least this many documents: worth a `sieve l
 STALE_DAYS = 7         # the document's own folder changed this many days after it: worth a `sieve stale`
 
 
+def _like_prefix(prefix):
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 def _quote(q):
     return '"' + q.replace('"', '\\"') + '"'
 
@@ -280,7 +284,7 @@ def cmd_find(c, a):
         print("\n" + "\n".join(lblock))
     from . import routes as RT
     try:
-        rt_block, rt_paths = RT.block(a.queries, shown)
+        rt_block, rt_paths = RT.block(a.queries, shown, within=a.within, since=a.since, conn=c)
     except Exception:
         rt_block, rt_paths = [], []
     if rt_block:
@@ -407,8 +411,8 @@ def cmd_stale(c, path):
         gap = (newest - mt) / 86400
         print(f"  its folder {core.short(unit)}: last change {core.day(newest)}"
               f"{f' ({gap:+.0f} d vs this doc)' if abs(gap) >= 1 else ''}, {nfiles}{'+' if capped else ''} files")
-    newer = c.execute("select path, mtime from docs where path like ? and path<>? and mtime>? order by mtime desc",
-                      (unit.rstrip('/') + '/%', path, mt + 86400)).fetchall()
+    newer = c.execute("select path, mtime from docs where path like ? escape '\\' and path<>? and mtime>? order by mtime desc",
+                      (_like_prefix(unit.rstrip('/') + '/'), path, mt + 86400)).fetchall()
     newer_data = [x for x in newer if core.kind_of(x[0]) != "doc"]
     newer = [x for x in newer if core.kind_of(x[0]) == "doc"]
     if newer or newer_data:
@@ -549,15 +553,15 @@ def cmd_doctor():
                         print(f"  {flag}links: {resolved}/{total} ({rate:.1f}% resolved, {missing} unresolved)")
                         if len(cfg.roots) > 1:
                             for root in cfg.roots:
-                                pref = root.rstrip("/") + "/"
+                                pat = _like_prefix(root.rstrip("/") + "/")
                                 r_ok = conn.execute(
-                                    "select count(*) from links l join docs d on d.id=l.doc where d.path like ?",
-                                    (pref + "%",),
+                                    "select count(*) from links l join docs d on d.id=l.doc where d.path like ? escape '\\'",
+                                    (pat,),
                                 ).fetchone()[0]
                                 r_miss = conn.execute(
                                     "select count(*) from unresolved u join docs d on d.id=u.doc "
-                                    "where u.how='anchored' and d.path like ?",
-                                    (pref + "%",),
+                                    "where u.how='anchored' and d.path like ? escape '\\'",
+                                    (pat,),
                                 ).fetchone()[0]
                                 r_tot = r_ok + r_miss
                                 if r_tot > 0:
@@ -931,6 +935,30 @@ def cmd_scan(a):
     return 0
 
 
+def _visual_sections_for(path_str):
+    """Fetch any indexed visual-extract sections for path_str as (crumb, title, line, body) tuples."""
+    from . import visual as VIS
+    idx = Path(core.CFG.index)
+    if not idx.is_file():
+        return []
+    abs_p = os.path.abspath(os.path.expanduser(path_str))
+    real_p = os.path.realpath(abs_p)
+    try:
+        conn = sqlite3.connect(f"file:{idx}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "select s.crumb, s.title, s.line, f.body "
+                "from secs s join docs d on d.id=s.doc join fts f on f.rowid=s.id "
+                "where (d.path=? or d.path=?) and s.crumb=? order by s.id",
+                (abs_p, real_p, VIS.DERIVED_CRUMB),
+            ).fetchall()
+            return [(r[0], r[1], r[2], r[3]) for r in rows]
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return []
+
+
 def _dispatch(a):
     if a.cmd == "init":
         return cmd_init(a)
@@ -972,6 +1000,7 @@ def _dispatch(a):
         from . import office as OFF
         fp = Path(a.file).expanduser()
         _, secs, _ = OFF.read_document(str(fp), ocr_cmd=core.CFG.data.get("pdf_ocr_cmd"))
+        secs = list(secs) + _visual_sections_for(str(fp))
         if a.cmd == "tree":
             for k, (crumb, title, line, body) in enumerate(secs, 1):
                 print(f"#{k:<4d}{line:6d} {'  ' * (crumb.count(' > ') + 1 if crumb else 0)}{title}  [{len(body.split())}w]")

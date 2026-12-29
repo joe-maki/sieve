@@ -14,7 +14,7 @@ Retrieval only: string matching over files. A hit is a pointer for the agent to 
 import collections, datetime, fnmatch, glob, json, os, re, shlex, sqlite3, time
 from pathlib import Path
 
-from . import calls as CALLS, core
+from . import calls as CALLS, core, office
 
 MIN_LINE = 25                          # shorter lines are too generic to prove a section was read
 SUMMARY_NAMES = r"^(README|INDEX|SUMMARY|HANDOFF|STATUS|OVERVIEW|MEMORY|NOTES|CHANGELOG|CLAUDE)\b"
@@ -367,8 +367,12 @@ _FILE_LINES = {}
 def file_lines(path):
     if path not in _FILE_LINES:
         try:
-            _FILE_LINES[path] = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+            if Path(path).suffix.lower() in office.BINARY_DOC_EXTS:
+                text, _, _ = office.read_document(path, ocr_cmd=core.CFG.data.get("pdf_ocr_cmd"))
+                _FILE_LINES[path] = text.splitlines()
+            else:
+                _FILE_LINES[path] = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
             _FILE_LINES[path] = []
     return _FILE_LINES[path]
 
