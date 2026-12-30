@@ -820,6 +820,47 @@ def main(argv=None):
     ro.add_argument("--hook", action="store_true", help="learn: run from a Claude Code Stop or SessionEnd hook "
                     "(reads the hook's JSON on stdin; learns that session now; never fails)")
     ro.add_argument("--json", help="eval: write the per-find rows to this file")
+    ch = sp.add_parser("chats", help="search past Claude Code and Antigravity transcripts with pre-LLM redaction")
+    ch_sp = ch.add_subparsers(dest="chats_action", required=True)
+    ch_ls = ch_sp.add_parser("list", help="list matching transcript sessions")
+    ch_ls.add_argument("--project")
+    ch_ls.add_argument("--since")
+    ch_ls.add_argument("--until")
+    ch_ls.add_argument("--touched", action="append", default=[])
+    ch_ls.add_argument("--source", choices=["all", "claude", "antigravity"], default="all")
+    ch_ls.add_argument("--subagents", action="store_true")
+    ch_ls.add_argument("--include-current", action="store_true")
+    ch_ls.add_argument("-n", type=int, default=20)
+    ch_ls.add_argument("--path", action="append", default=None)
+    ch_ls.add_argument("--json", action="store_true")
+    ch_q = ch_sp.add_parser("search", help="search clean transcript turns using grouped lexical probes")
+    ch_q.add_argument("wordings", nargs="+")
+    ch_q.add_argument("-e", "--entity", action="append", default=[])
+    ch_q.add_argument("--touched", action="append", default=[])
+    ch_q.add_argument("--project")
+    ch_q.add_argument("--since")
+    ch_q.add_argument("--until")
+    ch_q.add_argument("--role", choices=["all", "user", "assistant"], default="all")
+    ch_q.add_argument("--source", choices=["all", "claude", "antigravity"], default="all")
+    ch_q.add_argument("--include-tools", action="store_true")
+    ch_q.add_argument("--subagents", action="store_true")
+    ch_q.add_argument("--include-current", action="store_true")
+    ch_q.add_argument("-n", type=int, default=15)
+    ch_q.add_argument("--per-session", type=int, default=3)
+    ch_q.add_argument("--recent", action="store_true")
+    ch_q.add_argument("--path", action="append", default=None)
+    ch_q.add_argument("--json", action="store_true")
+    ch_sh = ch_sp.add_parser("show", help="show redacted surrounding turns for a session and line")
+    ch_sh.add_argument("session")
+    ch_sh.add_argument("--line", type=int, required=True)
+    ch_sh.add_argument("--context", type=int, default=2)
+    ch_sh.add_argument("--max-chars", type=int, default=8000)
+    ch_sh.add_argument("--offset", type=int, default=0)
+    ch_sh.add_argument("--include-tools", action="store_true")
+    ch_sh.add_argument("--subagents", action="store_true")
+    ch_sh.add_argument("--include-current", action="store_true", default=True)
+    ch_sh.add_argument("--path", action="append", default=None)
+    ch_sh.add_argument("--json", action="store_true")
     te = sp.add_parser("cartographer", aliases=["carto"], help="moved to scribe: `scribe map ...`")
     te.add_argument("rest", nargs=argparse.REMAINDER)
     from .misses import CAUSES
@@ -884,6 +925,29 @@ def main(argv=None):
         if a.action == "misses":
             return routes.misses(a.days)
         return routes.stats() if a.action == "stats" else routes.eval_(a.json)
+    if a.cmd == "chats":                           # reads JSONL directly, never opens SQLite index
+        from . import chats
+        if a.chats_action == "list":
+            chats.list_sessions(
+                project=a.project, since=a.since, until=a.until, touched=a.touched,
+                source=a.source, include_subagents=a.subagents, include_current=a.include_current,
+                n=a.n, as_json=a.json, paths=a.path,
+            )
+            return 0
+        if a.chats_action == "search":
+            chats.search(
+                a.wordings, entities=a.entity, touched=a.touched, project=a.project,
+                since=a.since, until=a.until, role=a.role, source=a.source,
+                include_tools=a.include_tools, include_subagents=a.subagents,
+                include_current=a.include_current, n=a.n, per_session=a.per_session,
+                recent=a.recent, as_json=a.json, paths=a.path,
+            )
+            return 0
+        return chats.show(
+            a.session, line=a.line, context=a.context, max_chars=a.max_chars, offset=a.offset,
+            include_tools=a.include_tools, include_subagents=a.subagents,
+            include_current=a.include_current, as_json=a.json, paths=a.path,
+        )
     if a.cmd in ("cartographer", "carto"):
         raise SystemExit("the cartographer moved to scribe (2026-12-14): run `scribe map " + " ".join(a.rest) +
                          "`. scribe reads this index; its map also holds scribe's records.")
