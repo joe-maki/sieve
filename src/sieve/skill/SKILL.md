@@ -64,6 +64,7 @@ document you will rely on; skip the rest. The table says why.
 | the newest of the top 30 (header) is newer than what you were going to cite | open it: it may supersede your top hit |
 | nothing recent on a status question | that is the answer: report the last activity date |
 | only data files (JSON, YAML) | reword toward the prose such a write-up would use |
+| hits span unrelated sibling project/task folders on a generic request ("the download folder", "these files") | verify folder scope before reading deeply — compare candidate folders via `ls`/filenames or `sieve wide` and re-run with `--in FOLDER` once the right folder is confirmed |
 | a facet with no hits | reword that facet 2–3 more ways before calling it absent |
 
 ## Wide cast: surveys and many-faceted questions
@@ -119,14 +120,11 @@ the run.
 - **A top-ranked summary is not the evidence.** Notes and syntheses rank well because they mention everything.
   Before relying on a claim, follow `sieve lineage` down to the document nearest the data, and cite that.
 - **Cite `path:line` for every claim** you pass on, and say how far it was checked (labels below).
-- **A miss is not absence.** sieve does not search code, files inside dataset folders (many files of one type),
-  files over 2 MB, Office/PDF files, past chat transcripts, or folders outside its roots. Say which of these
-  could hold the answer, and grep them when it matters.
+- **A miss is not absence.** sieve does not search source code (`.py`, `.js`, `.ts`, `.java`, …), legacy binary Office (`.doc`, `.xls`, `.ppt`), images, files inside dataset folders (many files of one type), files over 2 MB, Office/PDF files (unless `office_pdf` is enabled), past chat transcripts, or folders outside its roots. When a request involves scripts/codebases, legacy Office, images, or `Unindexed files matching query terms`, switch immediately to `Glob`/`Grep` or inspect the folder directly instead of looping on `sieve find`.
 - **Answers that exist only in a past chat.** If the user remembers deciding or listing something and no document
-  holds it, it may be in a chat transcript. Claude Code keeps them as `~/.claude/projects/<working folder, with
-  each / and other non-alphanumeric character turned into ->/*.jsonl`. Grep them for the distinctive words
-  (`grep -l` first, then read the matching lines). Transcripts can hold pasted secrets: quote only what answers
-  the question, never tokens, keys or passwords, and never copy a transcript elsewhere.
+  holds it, search past Claude Code and Antigravity transcripts with `sieve chats` (`list`, `search`, `show`) instead
+  of raw-reading JSONL files. `sieve chats` strips tool-result noise, flags next-turn user pushbacks, and redacts
+  pasted secrets before output. Cite `harness <short-session>:L<line>` and never copy raw transcripts elsewhere.
 - **⚑ status flags are pointers, not verdicts.** "superseded" beside a link often is about something else on
   that line. Read the line.
 - **Delegating a sweep:** tell each subagent to load this skill, and give it the question's facets and your
