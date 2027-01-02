@@ -165,6 +165,61 @@ class WideCast(unittest.TestCase):
             finally:
                 core.CFG, core.HOME = old_cfg, old_home
 
+    def test_fast_surfaces_explicitly_linked_non_lead_doc(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.realpath(td)
+            r = os.path.join(t, "work")
+            seed_u = os.path.join(r, "seed_u")
+            nb_u = os.path.join(r, "nb_u")
+            both_u = os.path.join(r, "both_u")
+            bc_u = os.path.join(r, "bc_u")
+            nb_brief = write(nb_u, "BRIEF.md", "# Nb Brief\nunique non-lead memo\n")
+            nb_readme = write(nb_u, "README.md", "# Nb Readme\noverview text\n")
+            both_brief = write(both_u, "BRIEF.md", "# Both Brief\nlinked memo inside seed unit\n")
+            both_readme = write(both_u, "README.md", "# Both Readme\nzeppelin anchor\n")
+            bc_brief = write(bc_u, "BRIEF.md", "# BC Brief\nshould be ignored\n")
+            write(seed_u, "README.md",
+                  f"# Seed\nzeppelin anchor\n"
+                  f"[nb]({nb_brief})\n"
+                  f"[both]({both_brief})\n"
+                  f"[bc]({bc_brief})\n")
+            map_p = os.path.join(t, "map.json")
+            nodes = {}
+            for u, flag in ((seed_u, None), (nb_u, None), (both_u, None), (bc_u, "broadcaster")):
+                nodes[u] = {"label": os.path.basename(u),
+                            "metadata": {"kind": "repo", "top": u, "role": "unit", "flag": flag, "docs": 1}}
+            edges = [
+                {"source": seed_u, "target": nb_u, "relation": "references", "directed": True,
+                 "metadata": {"level": "top", "weight": 1.0, "docs": 1, "links": 1}},
+                {"source": seed_u, "target": both_u, "relation": "references", "directed": True,
+                 "metadata": {"level": "top", "weight": 1.0, "docs": 1, "links": 1}},
+                {"source": seed_u, "target": bc_u, "relation": "references", "directed": True,
+                 "metadata": {"level": "top", "weight": 1.0, "docs": 1, "links": 1}},
+            ]
+            Path(map_p).write_text(json.dumps({"graph": {"metadata": {"broadcasters": [bc_u]},
+                                                         "nodes": nodes, "edges": edges}}))
+            cfgp = os.path.join(t, "config.json")
+            Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite"),
+                                              "map_graph": map_p, "usage_log": False}))
+            old_cfg, old_home = core.CFG, core.HOME
+            core.HOME = t
+            core.reload(cfgp)
+            try:
+                c, _ = core.connect()
+                try:
+                    core.build(c, verbose=False)
+                    out, _ = quiet(wide.fast, c, "check zeppelin", ["zeppelin anchor"])
+                    got = {p for p, _ in out["returned"]}
+                    self.assertIn(wide.tilde(nb_brief), got)
+                    self.assertIn(wide.tilde(nb_readme), got)
+                    self.assertIn(wide.tilde(both_brief), got)
+                    self.assertNotIn(wide.tilde(both_readme), got)
+                    self.assertNotIn(wide.tilde(bc_brief), got)
+                finally:
+                    c.close()
+            finally:
+                core.CFG, core.HOME = old_cfg, old_home
+
     def test_bad_run(self):
         with self.assertRaises(SystemExit):
             wide.advance(self.c, "no-such-run")

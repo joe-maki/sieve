@@ -738,15 +738,45 @@ def fast(c, question, wordings):
     # W0: damped-PPR graph neighbor units from base30 seeds + matching scribe records' first cited prose doc
     graph_docs, rec_docs, sem_docs = [], [], []
     seed_tops = collections.Counter()
+    linked_by_unit = collections.defaultdict(list)
     if mg:
-        for p in base[:15]:
+        seed_paths = base[:15]
+        for p in seed_paths:
             u = MH.unit_of(mg, p)
             if u:
                 seed_tops[u] += 1
+        if seed_paths:
+            marks = ",".join("?" * len(seed_paths))
+            link_counts = collections.defaultdict(collections.Counter)
+            for src_p, tgt_p in c.execute(
+                f"select d.path, td.path from links l "
+                f"join docs d on d.id = l.doc "
+                f"join docs td on td.path = l.target "
+                f"where d.path in ({marks})",
+                seed_paths,
+            ):
+                if tgt_p in bset or core.kind_of(tgt_p) != "doc":
+                    continue
+                su = MH.unit_of(mg, src_p)
+                tu = MH.unit_of(mg, tgt_p)
+                if not su or not tu or su == tu:
+                    continue
+                link_counts[tu][tgt_p] += 1
+            for tu, cnt in link_counts.items():
+                linked_by_unit[tu] = [p for p, _n in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))]
         for u in MH.ppr_expand_units(mg, seed_tops, k=12):
+            for p in linked_by_unit.get(u, ()):
+                if p not in bset and p not in graph_docs:
+                    graph_docs.append(p)
+                    break
             cands = _docs_under(c, u)
             cands = sorted(cands, key=lambda d: (not bool(LEAD.match(os.path.basename(d[0]))), -d[1]))
             for p, _mt in cands:
+                if p not in bset and p not in graph_docs:
+                    graph_docs.append(p)
+                    break
+        for tu in seed_tops:
+            for p in linked_by_unit.get(tu, ()):
                 if p not in bset and p not in graph_docs:
                     graph_docs.append(p)
                     break
