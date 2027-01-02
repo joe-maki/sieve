@@ -82,6 +82,11 @@ STOP = frozenset("a an and are as at be but by can did do does for from has have
                  "on or our so that the their them then there these this to was we were what when where which who "
                  "why will with you your vs versus about into over under between through only all any some more most "
                  "than".split())
+_LONG_Q_FILLER = frozenset(
+    "please based extract integrate organize combine complete using including relevant information existing "
+    "files file documents document according identify following ensure ensuring well such each find folder "
+    "directory same create prepare make need want wants must said".split()
+)
 _DATA_QUERY_RE = re.compile(
     r"(?:\.(?:json|jsonl|yaml|yml|toml|csv|tsv|txt|log|xlsx|xls|ods|parquet)\b|"
     r"\b(?:spreadsheets?|workbooks?|worksheets?|xlsx|csv|tsv)\b|"
@@ -89,6 +94,11 @@ _DATA_QUERY_RE = re.compile(
     re.I,
 )
 _RARE_ID_RE = re.compile(r"\b[A-Z]{2,8}-(?:[A-Z]{2,6}-)?\d{2,}(?:-\d+)?\b")
+_NAMED_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9/\\._-])([A-Za-z0-9][A-Za-z0-9_.-]{3,80}\."
+    r"(?:md|markdown|txt|json|jsonl|yaml|yml|toml|csv|tsv|xlsx|xls|ods|docx|doc|pptx|ppt|pdf|html|htm|rst|org))\b",
+    re.I,
+)
 KINDS = {"doc": [".md", ".markdown", ".rst", ".org"],
          "data": [".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".parquet", ".feather", ".arrow", ".xlsx", ".xls",
                   ".ods", ".sqlite", ".db", ".duckdb", ".npy", ".npz", ".pkl", ".pickle", ".h5", ".hdf5",
@@ -1211,12 +1221,28 @@ def _split_alts(text):
 
 
 def _flat_query(query, all_terms=False):
-    """Flat OR (or AND) FTS5 query with unquoted stopwords and bare 1-char alnum tokens stripped."""
+    """Flat OR (or AND) FTS5 query with unquoted stopwords and bare 1-char alnum tokens stripped.
+
+    Quoted spans longer than 6 words or 64 chars are treated as wrapped sentences (not exact search
+    phrases) and tokenized into their constituent terms so pasted questions do not return 0 hits.
+    """
     raw = re.findall(r'"[^"]+"|[\w\'-]+\*?', query)
     if not raw:
         return ""
-    kept = [w for w in raw if w.startswith('"') or (w.lower() not in STOP and not (len(w) == 1 and w.isalnum()))]
-    use = kept or raw
+    expanded = []
+    for w in raw:
+        if len(w) >= 2 and w[0] == '"' and w[-1] == '"':
+            inner = w[1:-1]
+            if len(inner) > 64 or len(inner.split()) > 6:
+                expanded.extend(re.findall(r"[\w'-]+\*?", inner))
+                continue
+        expanded.append(w)
+    kept = [w for w in expanded if w.startswith('"') or (w.lower() not in STOP and not (len(w) == 1 and w.isalnum()))]
+    if len(kept) >= 12:
+        pruned = [w for w in kept if w.startswith('"') or w.lower() not in _LONG_Q_FILLER]
+        if len(pruned) >= 6:
+            kept = pruned
+    use = kept or expanded
     terms = list(dict.fromkeys(ft for ft in (_fts_term(w) for w in use) if ft))
     if not terms:
         return ""
@@ -1456,8 +1482,8 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
             hit_by[path].append((qi, r))
             if path not in best or r < best[path][0]:
                 best[path] = (r, mt, n, did, ss, used_q)
-    # Rare structured-ID exact boost: a needle-in-a-haystack ID (matching <= rare_id_max_docs)
-    # bypasses DATA_DEMOTE so spreadsheets/PDFs/memos holding that exact ID surface cleanly.
+    # Rare structured-ID & explicit filename exact boost: a needle-in-a-haystack ID or named file
+    # (matching <= rare_id_max_docs) bypasses DATA_DEMOTE so spreadsheets/PDFs/memos surface cleanly.
     rare_cap = int(CFG.data.get("rare_id_max_docs", 10))
     if rare_cap > 0:
         id_toks = list(dict.fromkeys(m.group(0) for q in queries for m in _RARE_ID_RE.finditer(q)))[:6]
@@ -1472,6 +1498,28 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
                     score[path] += mult * rrf
                     if path not in best or r < best[path][0]:
                         best[path] = (r, mt, n, did, ss, id_q)
+        fn_toks = list(dict.fromkeys(m.group(1) for q in queries for m in _NAMED_FILE_RE.finditer(q)))[:6]
+        since_ts = datetime.datetime.combine(datetime.date.fromisoformat(since), datetime.time()).timestamp() \
+            if since else 0
+        for fn in fn_toks:
+            fn_fts = f'path:"{re.sub(r"[^A-Za-z0-9]+", " ", fn).strip()}"'
+            if fn_fts == 'path:""':
+                continue
+            try:
+                fn_rows = _run_fts_rows(c, fn_fts, within, since_ts)
+            except sqlite3.OperationalError:
+                continue
+            fn_docs = collections.OrderedDict()
+            for path, mt, sha, did, sid, crumb, title, line in fn_rows:
+                fn_docs.setdefault(path, (mt, did, []))[2].append((sid, crumb, title, line))
+            if 1 <= len(fn_docs) <= rare_cap:
+                for r, (path, (mt, did, ss)) in enumerate(fn_docs.items(), 1):
+                    rrf = 1.0 / (RRF_K + r)
+                    rare_bonus[path] += rrf
+                    mult = stale_mult if path in stale_paths else 1.0
+                    score[path] += mult * rrf
+                    if path not in best or r < best[path][0]:
+                        best[path] = (r, mt, len(ss), did, ss, fn_fts)
     # Zero-lexical structured-ID/code guard: suppress dense-only injection on absent IDs/literals.
     if not score and _is_structured_only_queries(queries):
         return [], capped

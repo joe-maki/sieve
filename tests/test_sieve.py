@@ -882,3 +882,75 @@ class LexicalQueries(unittest.TestCase):
                     os.environ.pop("SIEVE_USAGE_LOG", None)
                 else:
                     os.environ["SIEVE_USAGE_LOG"] = old_env
+
+    def test_rsi_target1_query_parsing_and_named_file_boost(self):
+        # 1. Must-fire: wrapped long sentence quote (>6 words / >64 chars) unpacks into terms
+        long_q = '"What is the complete required content of a production rollout plan for introducing a new model version?"'
+        p_long, _, gr_long = core.parse_query(long_q)
+        self.assertEqual(gr_long, [])
+        self.assertIn(" OR ", p_long)
+        self.assertIn('"production"', p_long)
+        self.assertIn('"rollout"', p_long)
+
+        # Must-stay-silent: short exact phrase stays intact as a literal phrase
+        p_short, _, _ = core.parse_query('how to check "cold start" latency')
+        self.assertIn('"cold start"', p_short)
+
+        # 2. Must-fire: long-query filler pruning (>=12 non-stop tokens) drops scaffolding words
+        verbose_q = (
+            "Please based extract relevant information existing documents files folder "
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
+        )
+        p_verb, _, _ = core.parse_query(verbose_q)
+        self.assertNotIn('"please"', p_verb.lower())
+        self.assertNotIn('"relevant"', p_verb.lower())
+        self.assertIn('"alpha"', p_verb.lower())
+        self.assertIn('"lambda"', p_verb.lower())
+
+        # Must-stay-silent: short query (<12 non-stop tokens) keeps words untouched
+        p_keep, _, _ = core.parse_query("find relevant files alpha beta")
+        self.assertIn('"relevant"', p_keep.lower())
+        self.assertIn('"files"', p_keep.lower())
+
+        # 3. Must-fire: explicit named filename boost (<= rare_id_max_docs) beats generic body-match doc
+        #    Must-stay-silent: absent filename and high-frequency filename (> rare_id_max_docs) do not boost
+        with tempfile.TemporaryDirectory() as t:
+            target = write(t, "reports/monthly_alpha_report_01.txt", "Brief summary row.\n")
+            distractor = write(
+                t,
+                "notes/generic.md",
+                "# Generic\n" + ("monthly alpha report summary analysis overview " * 12) + "\n",
+            )
+            # 12 common-named files (> rare_id_max_docs=10) must NOT receive needle boost
+            for i in range(12):
+                write(t, f"bulk_{i:02d}/common_notes.md", f"Common note {i} with plain content.\n")
+            cfgp = Path(t) / "cfg.json"
+            cfgp.write_text(json.dumps({
+                "roots": [t],
+                "index": str(Path(t) / "i.sqlite"),
+                "rare_id_max_docs": 10,
+                "usage_log": False,
+            }))
+            old_cfg = core.CFG
+            try:
+                core.reload(str(cfgp))
+                c, _ = core.connect()
+                core.build(c, verbose=False)
+                core.load_docs(c)
+                ranked, _ = core.rank_many(
+                    c,
+                    ["Extract monthly alpha summary from `monthly_alpha_report_01.txt` and missing_file_99.txt"],
+                    semantic=False,
+                )
+                self.assertGreaterEqual(len(ranked), 2)
+                self.assertEqual(ranked[0][0], target)
+                self.assertNotEqual(ranked[0][0], distractor)
+                # Absent filename returns no spurious bonus; high-frequency filename stays unboosted
+                r_common, _ = core.rank_many(c, ["common_notes.md plain content"], semantic=False)
+                common_hits = [r for r in r_common if r[0].endswith("common_notes.md")]
+                self.assertEqual(len(common_hits), 12)
+                # Verify all hits stay at pure RRF rank score (no rare_bonus added)
+                self.assertLessEqual(r_common[0][4], 1.0 / (core.RRF_K + 1) + 1e-9)
+                c.close()
+            finally:
+                core.CFG = old_cfg
