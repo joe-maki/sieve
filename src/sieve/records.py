@@ -73,12 +73,11 @@ class Records:
             self._db = db
         return self._db
 
-    def match(self, wordings, share=IDF_SHARE):
-        """{id: [rank under each wording]} for records covering at least `share` (default 0.55) of each wording's
-        IDF-weighted terms (or groups for grouped queries), ordered by IDF coverage then BM25."""
-        out = {}
+    def _term_stats(self, q):
+        """Parse wording `q` into (kind, order_q, hits_list, n_oov, n_spec, n_gen) over this catalog's FTS index."""
         db = self._fts()
         n_recs = max(1, len(self.recs))
+        gen_cut = 0.10 * n_recs
 
         def _hits(fts_q):
             try:
@@ -86,39 +85,68 @@ class Records:
             except sqlite3.Error:
                 return set()
 
+        primary, fallback, groups = core.parse_query(q)
+        if not primary:
+            return None
+        if groups:
+            return ("groups", fallback or primary, [_hits(g) for g in groups], 0, 0, 0)
+        words = list(dict.fromkeys(
+            t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+\*?', q) if t
+        ))
+        kept = [w for w in words
+                if w.lower() not in MATCH_STOP and len(w) >= 2]
+        terms = list(dict.fromkeys(
+            ft for ft in (core._fts_term(w) for w in (kept or words)) if ft
+        ))
+        if not terms:
+            return None
+        hits_list = [_hits(ft) for ft in terms]
+        n_oov = sum(1 for h in hits_list if not h)
+        n_spec = sum(1 for h in hits_list if 0 < len(h) < gen_cut)
+        n_gen = sum(1 for h in hits_list if len(h) >= gen_cut)
+        return ("flat", " OR ".join(terms), hits_list, n_oov, n_spec, n_gen)
+
+    def _is_generic_query(self, wordings):
+        """True on catalogs with >= 20 records when every present query term hits >= 10% of the catalog."""
+        if len(self.recs) < 20:
+            return False
+        saw_gen = False
+        for q in wordings:
+            st = self._term_stats(q)
+            if not st:
+                continue
+            kind, _, _, _, n_spec, n_gen = st
+            if kind == "groups" or n_spec > 0:
+                return False
+            if n_gen > 0:
+                saw_gen = True
+        return saw_gen
+
+    def match(self, wordings, share=IDF_SHARE):
+        """{id: [rank under each wording]} for records covering at least `share` (default 0.55) of each wording's
+        IDF-weighted terms (or groups for grouped queries), ordered by IDF coverage then BM25."""
+        out = {}
+        db = self._fts()
+        n_recs = max(1, len(self.recs))
         max_iw = math.log(n_recs + 1) + 1.0
         for q in wordings:
-            primary, fallback, groups = core.parse_query(q)
-            if not primary:
+            st = self._term_stats(q)
+            if not st:
                 continue
+            kind, order_q, hits_list, n_oov, n_spec, n_gen = st
+            if kind == "flat" and n_recs >= 20:
+                # Reject boilerplate-only queries and OOV rare-term + generic boilerplate decoys.
+                if n_spec == 0 and n_gen > 0 and n_oov == 0:
+                    continue
+                if n_oov >= 1 and n_gen >= 2 and n_spec <= 1:
+                    continue
             acc = collections.defaultdict(float)
             total_w = 0.0
-            if groups:
-                for g_fts in groups:
-                    rids = _hits(g_fts)
-                    iw = math.log((n_recs + 1) / (len(rids) + 1)) + 1.0 if rids else max_iw
-                    total_w += iw
-                    for rid in rids:
-                        acc[rid] += iw
-                order_q = fallback or primary
-            else:
-                words = list(dict.fromkeys(
-                    t.strip('"') for t in re.findall(r'"[^"]+"|[\w\'-]+\*?', q) if t
-                ))
-                kept = [w for w in words
-                        if w.lower() not in MATCH_STOP and len(w) >= 2]
-                terms = list(dict.fromkeys(
-                    ft for ft in (core._fts_term(w) for w in (kept or words)) if ft
-                ))
-                if not terms:
-                    continue
-                for ft in terms:
-                    rids = _hits(ft)
-                    iw = math.log((n_recs + 1) / (len(rids) + 1)) + 1.0 if rids else max_iw
-                    total_w += iw
-                    for rid in rids:
-                        acc[rid] += iw
-                order_q = " OR ".join(terms)
+            for rids in hits_list:
+                iw = math.log((n_recs + 1) / (len(rids) + 1)) + 1.0 if rids else max_iw
+                total_w += iw
+                for rid in rids:
+                    acc[rid] += iw
             if total_w <= 0:
                 continue
             keep = {rid: sw / total_w for rid, sw in acc.items() if (sw / total_w) >= share}
@@ -223,23 +251,32 @@ def _short(p):
 def block(rs, wordings, result_paths, n=6, shown=None):
     """The RECORDED block's lines (empty when nothing applies). `shown`, a list, gains the ids the block names (pages
     first), so the usage log can say which records an agent saw (scribe's exposure measure, KICKOFF-clues-W2 §3)."""
-    if not rs:
+    if not rs or rs._is_generic_query(wordings):
         return []
     hits = rs.match(wordings)
-    loose_hits = rs.match(wordings, share=0.25)
-    cited = collections.OrderedDict()
+    loose_hits = {} if hits else rs.match(wordings, share=0.25)
+    # Fused like find: each wording matching enough of a record's IDF-weighted terms adds 1/(RRF_K + rank);
+    # citing a returned doc boosts full hits. When no full hit exists, allow top-3 low-degree cites
+    # (fan-in <= 2 on catalogs with >= 20 records) before the first hub doc, or non-hub (fan-in < 5)
+    # top-5 loose hits; hubs (fan-in >= 5) require full hits.
+    n_recs = len(rs.recs)
+    cited = {}
+    saw_hub = False
     for i, p in enumerate(result_paths):
-        for rid, _ in rs.by_path.get(p, []):
-            cited.setdefault(rid, i)
-    # fused like find: each wording that matches enough of a record's IDF-weighted terms adds 1/(RRF_K + rank);
-    # citing a returned document boosts a matching record, or adds a top-5 cited record ONLY when it has at least
-    # partial lexical overlap (25% IDF share) — never splashing zero-overlap records from shared canon/hub files
+        plist = rs.by_path.get(p, [])
+        fan = len(plist)
+        for rid, _ in plist:
+            allow_ld = (not hits and not saw_hub and i < 3 and fan <= 2 and n_recs >= 20)
+            allow_loose = (not hits and i < 5 and fan < 5 and rid in loose_hits)
+            if (rid in hits or allow_ld or allow_loose) and rid not in cited:
+                cited[rid] = i
+        if fan >= 5:
+            saw_hub = True
     score = collections.Counter()
     for rid, ranks in hits.items():
         score[rid] += sum(1 / (core.RRF_K + r) for r in ranks)
     for rid, i in cited.items():
-        if rid in hits or (i < 5 and rid in loose_hits):
-            score[rid] += 1 / (core.RRF_K + i)
+        score[rid] += 1 / (core.RRF_K + i)
     pick = sorted(score, key=lambda r: (-score[r], r))
     if not pick:
         return []

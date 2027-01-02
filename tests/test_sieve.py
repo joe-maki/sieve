@@ -954,3 +954,82 @@ class LexicalQueries(unittest.TestCase):
                 c.close()
             finally:
                 core.CFG = old_cfg
+
+    def test_within_none_coercion_and_records_guards(self):
+        from sieve import records as RC
+
+        # 1. Must-fire / must-stay-silent: within=None matches within="" instead of filtering out everything
+        with tempfile.TemporaryDirectory() as t:
+            p_a = write(t, "alpha/note.md", "# Alpha\nCalibration curve for zeolite sample.\n")
+            p_b = write(t, "beta/other.md", "# Beta\nUnrelated timber acoustics note.\n")
+            cfgp = Path(t) / "cfg.json"
+            cfgp.write_text(json.dumps({"roots": [t], "index": str(Path(t) / "i.sqlite"), "usage_log": False}))
+            old_cfg = core.CFG
+            try:
+                core.reload(str(cfgp))
+                c, _ = core.connect()
+                core.build(c, verbose=False)
+                core.load_docs(c)
+                r_empty, _ = core.rank_many(c, ["zeolite calibration"], within="", semantic=False)
+                r_none, _ = core.rank_many(c, ["zeolite calibration"], within=None, semantic=False)
+                self.assertEqual([r[0] for r in r_none], [r[0] for r in r_empty])
+                self.assertEqual(r_none[0][0], p_a)
+                r_raw_none, _, _ = core._rank_raw(c, "zeolite calibration", within=None)
+                self.assertEqual([r[0] for r in r_raw_none], [p_a])
+                # Must-stay-silent: real within filter still excludes non-matching paths
+                r_filt, _ = core.rank_many(c, ["zeolite calibration"], within="beta", semantic=False)
+                self.assertEqual(r_filt, [])
+                self.assertNotEqual(p_b, p_a)
+                c.close()
+            finally:
+                core.CFG = old_cfg
+
+        # 2. Records guards on a >= 20 record catalog with a hub doc (fan-in=6) and dedicated doc (fan-in=1)
+        hub_doc = "/tmp/ws/hub/protocol.md"
+        ded_doc = "/tmp/ws/unit/diagnostics.md"
+        recs = {}
+        for i in range(24):
+            rid = f"F-{i:03d}"
+            r = RC.Rec({
+                "record": rid,
+                "kind": "finding",
+                "headline": f"unit{i} shared alpha beta gamma delta baseline",
+                "text": f"unit{i} topic{i} shared alpha beta gamma delta baseline",
+                "status": "current",
+                "checks": [],
+            })
+            if i < 6:
+                r.cites.append((hub_doc, "1"))
+            if i == 10:
+                r.cites.append((ded_doc, "1"))
+                r.headline = "unit10 unique xenon catalyst finding"
+                r.text = "unit10 unique xenon catalyst finding"
+            recs[rid] = r
+        rs = RC.Records(recs, [("/tmp/ws/graph.json", {"written": "2027-01-01"})])
+
+        # Low-degree cite route must-fire when dedicated doc leads (i=0, fan-in=1, zero lexical overlap)
+        shown_ld = []
+        RC.block(rs, ["paraphrased unindexed terms"], [ded_doc], shown=shown_ld)
+        self.assertEqual(shown_ld, ["F-010"])
+
+        # Low-degree cite route must-stay-silent behind a hub doc (fan-in=6 at i=0)
+        shown_hub_first = []
+        RC.block(rs, ["paraphrased unindexed terms"], [hub_doc, ded_doc], shown=shown_hub_first)
+        self.assertEqual(shown_hub_first, [])
+
+        # Hub splash & OOV rare-term decoy must-stay-silent
+        shown_gen = []
+        RC.block(rs, ["shared alpha beta gamma delta"], [hub_doc], shown=shown_gen)
+        self.assertEqual(shown_gen, [])
+        shown_decoy = []
+        RC.block(rs, ["shared alpha beta gamma unit0 rarestabsentterm"], [hub_doc], shown=shown_decoy)
+        self.assertEqual(shown_decoy, [])
+
+        # Specific recorded query must-fire (and suppress unrelated loose hub siblings)
+        shown_pos = []
+        RC.block(rs, ["xenon catalyst finding"], [hub_doc, ded_doc], shown=shown_pos)
+        self.assertEqual(shown_pos, ["F-010"])
+        # Multi-wording query with one OOV verb and >= 2 specific terms still fires
+        shown_multi = []
+        RC.block(rs, ["xenon catalyst shared unindexedverb"], [ded_doc], shown=shown_multi)
+        self.assertEqual(shown_multi, ["F-010"])

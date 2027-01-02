@@ -1370,6 +1370,7 @@ def _rank_raw(c, query, within="", since=None, all_terms=False):
     """Like rank(), but returns raw unhydrated rows + the FTS query that matched.
     Returns ([(path, mtime, n_section_hits, doc_id, [(sid, crumb, title, line), ...])], capped, used_fts_q).
     """
+    within = within or ""
     primary, fallback, _ = parse_query(query, all_terms=all_terms)
     if not primary:
         return [], False, ""
@@ -1456,6 +1457,7 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
     """
     ensure_docs(c)
+    within = within or ""
     score, raw_lex, rare_bonus = collections.Counter(), collections.Counter(), collections.Counter()
     best, hit_by, capped = {}, collections.defaultdict(list), False
     stale_mult = float(CFG.data.get("stale_demote", 1.0))
