@@ -835,3 +835,50 @@ class LexicalQueries(unittest.TestCase):
                     c_ro.close()
             finally:
                 core.CFG, core.HOME = old_cfg, old_home
+
+    def test_usage_log_env_and_config_isolation(self):
+        import types
+        from sieve import usage
+
+        with tempfile.TemporaryDirectory() as t:
+            log_file = Path(t) / "usage.jsonl"
+            cfgp = Path(t) / "config.json"
+            old_cfg = core.CFG
+            old_env = os.environ.get("SIEVE_USAGE_LOG")
+            args = types.SimpleNamespace(queries=["alpha probe"], file=None)
+            try:
+                # Must-fire: writes when enabled via config path
+                os.environ.pop("SIEVE_USAGE_LOG", None)
+                cfgp.write_text(json.dumps({"roots": [], "usage_log": str(log_file)}))
+                core.reload(str(cfgp))
+                usage.record("find", args, 0.1, results=1)
+                self.assertTrue(log_file.is_file())
+                self.assertEqual(len(log_file.read_text().splitlines()), 1)
+
+                # Must-stay-silent: disabled via SIEVE_USAGE_LOG env var (overrides config)
+                for off_val in ("0", "false", "off", "none", "no", ""):
+                    os.environ["SIEVE_USAGE_LOG"] = off_val
+                    usage.record("find", args, 0.1, results=1)
+                self.assertEqual(len(log_file.read_text().splitlines()), 1)
+
+                # Must-fire: SIEVE_USAGE_LOG env path redirects writes away from config path
+                env_log = Path(t) / "env_usage.jsonl"
+                os.environ["SIEVE_USAGE_LOG"] = str(env_log)
+                usage.record("find", args, 0.2, results=2)
+                self.assertTrue(env_log.is_file())
+                self.assertEqual(len(env_log.read_text().splitlines()), 1)
+                self.assertEqual(len(log_file.read_text().splitlines()), 1)
+
+                # Must-stay-silent: disabled via config usage_log: false
+                os.environ.pop("SIEVE_USAGE_LOG", None)
+                cfgp.write_text(json.dumps({"roots": [], "usage_log": False}))
+                core.reload(str(cfgp))
+                self.assertIsNone(usage.log_path())
+                usage.record("find", args, 0.1, results=1)
+                self.assertEqual(len(log_file.read_text().splitlines()), 1)
+            finally:
+                core.CFG = old_cfg
+                if old_env is None:
+                    os.environ.pop("SIEVE_USAGE_LOG", None)
+                else:
+                    os.environ["SIEVE_USAGE_LOG"] = old_env

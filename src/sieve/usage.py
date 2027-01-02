@@ -13,6 +13,12 @@ FOLLOW_UPS = ("gaps", "stale", "lineage", "show")
 
 
 def log_path():
+    env_v = os.environ.get("SIEVE_USAGE_LOG")
+    if env_v is not None:
+        raw = env_v.strip()
+        if raw.lower() in ("", "0", "false", "off", "none", "no"):
+            return None
+        return Path(os.path.expanduser(raw))
     v = core.CFG.data.get("usage_log", None)
     if v is False:
         return None
