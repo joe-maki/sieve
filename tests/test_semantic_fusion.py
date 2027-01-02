@@ -547,6 +547,74 @@ class SemanticFusionTests(unittest.TestCase):
             by_p2 = {r[0]: r[4] for r in ranked_a_silent}
             self.assertAlmostEqual(by_p2[self.approved], (1.0 / 21) + 0.35 * (1.0 / 100), places=6)
 
+    def test_cosine_scaled_dense_rrf_ramps_020_to_040(self):
+        # Weak cosine (<= 0.20) gets 0 dense boost; mid (0.30) gets 0.5x; strong (>= 0.40) gets 1.0x.
+        def fake_rank_raw(c, query, within="", since=None, all_terms=False):
+            return ([
+                (self.approved, 100.0, 1, 1, [(0, "", "v2", 1)]),
+                (self.other, 90.0, 1, 3, [(0, "", "other", 1)]),
+            ], False, query)
+
+        core.CFG.data["semantic"] = {"enabled": True, "alpha": 0.35, "dense_rrf_k": 60, "lex_gate": "off"}
+        with mock.patch.object(core, "_rank_raw", side_effect=fake_rank_raw), \
+                mock.patch.object(SEM, "is_active", return_value=True):
+            with mock.patch.object(SEM, "rank_queries", return_value=[(self.other, 1.0 / 21, 0.18)]):
+                r_low, _ = core.rank_many(self.c, ["retention"], semantic=True)
+            by_low = {r[0]: r[4] for r in r_low}
+            self.assertEqual(r_low[0][0], self.approved)
+            self.assertAlmostEqual(by_low[self.other], 1.0 / 22, places=6)
+
+            with mock.patch.object(SEM, "rank_queries", return_value=[(self.other, 1.0 / 21, 0.30)]):
+                r_mid, _ = core.rank_many(self.c, ["retention"], semantic=True)
+            by_mid = {r[0]: r[4] for r in r_mid}
+            self.assertAlmostEqual(by_mid[self.other], (1.0 / 22) + (0.35 * 0.5) * (1.0 / 61), places=6)
+
+            with mock.patch.object(SEM, "rank_queries", return_value=[(self.other, 1.0 / 21, 0.45)]):
+                r_hi, _ = core.rank_many(self.c, ["retention"], semantic=True)
+            by_hi = {r[0]: r[4] for r in r_hi}
+            self.assertAlmostEqual(by_hi[self.other], (1.0 / 22) + 0.35 * (1.0 / 61), places=6)
+
+    def test_prose_json_exempt_from_data_demote_while_structured_json_stays_demoted(self):
+        prose_body = " ".join([
+            "Customer discovery notes describe merchant reconciliation workflows and dispute triage",
+            "requirements across regional operations teams before signing an enterprise agreement.",
+            "Security reviewers requested dedicated deployment isolation, audit logging retention,",
+            "and documented incident response SLAs prior to migrating production payment traffic.",
+            "Engineering leads plan a two week pilot with parity verification checks next month.",
+        ])
+        prose_json = _write(
+            self.root,
+            "crm/account.json",
+            json.dumps({"title": "Acme Payments", "content": prose_body}),
+        )
+        struct_json = _write(
+            self.root,
+            "data/tokens.json",
+            json.dumps({"items": ["tok_" + str(i) for i in range(60)], "payload": " ".join(["x9f_2a"] * 60)}),
+        )
+        array_json = _write(
+            self.root,
+            "data/list.json",
+            json.dumps([{"id": i, "note": prose_body} for i in range(2)]),
+        )
+        self.assertTrue(core._is_prose_json(prose_json))
+        self.assertFalse(core._is_prose_json(struct_json))
+        self.assertFalse(core._is_prose_json(array_json))
+        self.assertFalse(core._is_prose_json(self.data_plain))
+
+        def fake_rank_raw(c, query, within="", since=None, all_terms=False):
+            return ([
+                (struct_json, 100.0, 1, 10, [(0, "", "tokens", 1)]),
+                (prose_json, 100.0, 1, 11, [(0, "", "acme", 1)]),
+            ], False, query)
+
+        with mock.patch.object(core, "_rank_raw", side_effect=fake_rank_raw):
+            ranked, _ = core.rank_many(self.c, ["retention policy"], semantic=False)
+        by_p = {r[0]: r[4] for r in ranked}
+        self.assertAlmostEqual(by_p[prose_json], 1.0 / (core.RRF_K + 2), places=6)
+        self.assertAlmostEqual(by_p[struct_json], core.DATA_DEMOTE / (core.RRF_K + 1), places=6)
+        self.assertGreater(by_p[prose_json], by_p[struct_json])
+
 
 class IdLinksPruningTests(unittest.TestCase):
     def setUp(self):

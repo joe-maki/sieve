@@ -1192,6 +1192,44 @@ def tag(lin):
 
 # ---------- ranking ----------
 
+_PROSE_JSON_CACHE = {}
+
+
+def _is_prose_json(path):
+    """True for single-object JSON records containing a substantial natural-language prose field."""
+    if not path or os.path.splitext(path)[1].lower() != ".json":
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if st.st_size < 200 or st.st_size > 200_000:
+        return False
+    ck = (path, st.st_mtime_ns, st.st_size)
+    cached = _PROSE_JSON_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    res = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            obj = json.load(fh)
+        if isinstance(obj, dict):
+            for val in obj.values():
+                if isinstance(val, str) and len(val) >= 250:
+                    words = val.split()[:80]
+                    if len(words) >= 40:
+                        alpha = sum(1 for w in words if w.strip(".,;:!?\"'()-").isalpha())
+                        if alpha >= len(words) * 0.65:
+                            res = True
+                            break
+    except (OSError, ValueError):
+        res = False
+    if len(_PROSE_JSON_CACHE) > 4096:
+        _PROSE_JSON_CACHE.clear()
+    _PROSE_JSON_CACHE[ck] = res
+    return res
+
+
 def wants_data(queries):
     """True when any wording names a data extension, snake_case field, or dotted key."""
     return any(_DATA_QUERY_RE.search(q) for q in queries)
@@ -1470,12 +1508,16 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
             ) if st in STALE_STATUSES}
         except sqlite3.OperationalError:
             stale_paths = set()
+    def _dd_mult(p, demote_flag):
+        if demote_flag and kind_of(p) == "data" and not _is_prose_json(p):
+            return DATA_DEMOTE
+        return 1.0
     for qi, q in enumerate(queries):
         demote = not wants_data([q])
         ranked, cap, used_q = _rank_raw(c, q, within, since, all_terms)
         capped |= cap
         for r, (path, mt, n, did, ss) in enumerate(ranked, 1):
-            mult = DATA_DEMOTE if (demote and kind_of(path) == "data") else 1.0
+            mult = _dd_mult(path, demote)
             if path in stale_paths:
                 mult *= stale_mult
             rrf = 1.0 / (RRF_K + r)
@@ -1563,13 +1605,13 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
                     for p, lsc in lex_rrf.items():
                         s_m = stale_mult if p in stale_paths else 1.0
                         m_p = s_m
-                        if demote_all and kind_of(p) == "data" and p not in rare_bonus:
-                            m_p *= DATA_DEMOTE
+                        if demote_all and p not in rare_bonus:
+                            m_p *= _dd_mult(p, True)
                         lex_eff.append((lsc * m_p + rare_bonus.get(p, 0.0) * s_m, p))
                     lex_eff.sort(reverse=True)
                     s1, p1 = lex_eff[0]
                     s2 = lex_eff[1][0] if len(lex_eff) > 1 else 0.0
-                    p1_trusted = (p1 not in stale_paths) and (kind_of(p1) != "data" or p1 in rare_bonus)
+                    p1_trusted = (p1 not in stale_paths) and (kind_of(p1) != "data" or p1 in rare_bonus or _is_prose_json(p1))
                     if p1_trusted and s1 > 0:
                         lex1_p = p1
                         if lex_gate == "adaptive":
@@ -1582,15 +1624,18 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
                             )
                             if strong_consensus and not has_den_edge:
                                 alpha_eff = alpha * 0.4
-                den_rrf = {p: alpha_eff / (den_k + r) for p, r in den_ranks.items()}
+                den_rrf = {
+                    p: (alpha_eff * min(1.0, max(0.0, den_cos[p] - 0.20) * 5.0) if p in den_cos else alpha_eff) / (den_k + r)
+                    for p, r in den_ranks.items()
+                }
                 fused = collections.Counter()
                 for p in set(lex_rrf) | set(den_rrf):
                     if p not in best and p in den_cos and den_cos[p] < min_cos:
                         continue
                     s_mult = stale_mult if p in stale_paths else 1.0
                     mult = s_mult
-                    if demote_all and kind_of(p) == "data" and p not in rare_bonus:
-                        mult *= DATA_DEMOTE
+                    if demote_all and p not in rare_bonus:
+                        mult *= _dd_mult(p, True)
                     rb = rare_bonus.get(p, 0.0) * s_mult
                     fused[p] = (lex_rrf.get(p, 0.0) + den_rrf.get(p, 0.0)) * mult + rb
                 if lex_gate == "protect" and lex1_p is not None and lex1_p in fused:
