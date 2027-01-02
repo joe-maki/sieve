@@ -27,6 +27,16 @@ from . import core
 DEFAULT_MODEL = "minishlab/potion-retrieval-32M"
 DEFAULT_ALPHA = 0.35
 DEFAULT_MIN_COS = 0.25
+DEFAULT_DENSE_RRF_K = 60
+DEFAULT_SECTION_VECTORS = False
+DEFAULT_LEX_GATE = "auto"
+VALID_LEX_GATES = ("off", "adaptive", "protect", "auto")
+MAX_DOC_TEXT_CHARS = 4800
+MAX_HEADINGS_CHARS = 2000
+MAX_SECS_PER_DOC = 16
+MIN_SEC_BODY_CHARS = 120
+MULTI_VEC_MIN_SECS = 3
+MULTI_VEC_MIN_BODY_CHARS = 2000
 DEFAULT_VENV = "~/.cache/sieve/semantic-venv"
 ALT_VENV = "~/.cache/sieve-dense-venv"
 DEFAULTS = {
@@ -34,6 +44,9 @@ DEFAULTS = {
     "model": DEFAULT_MODEL,
     "alpha": DEFAULT_ALPHA,
     "min_cos": DEFAULT_MIN_COS,
+    "dense_rrf_k": DEFAULT_DENSE_RRF_K,
+    "section_vectors": DEFAULT_SECTION_VECTORS,
+    "lex_gate": DEFAULT_LEX_GATE,
     "venv": "",
 }
 LOCAL_MODEL_DIRS = {
@@ -41,7 +54,8 @@ LOCAL_MODEL_DIRS = {
     "minishlab/potion-base-8M": "~/.cache/sieve/potion-base8",
 }
 _OP_RE = re.compile(r'[()|*"<>]')
-_MEM_CACHE = {}  # (npy_path, mtime) -> (vecs_float32, meta_docs)
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n?", re.DOTALL)
+_MEM_CACHE = {}  # (npy_path, mtime, size) -> (vecs_float32, meta_docs, vec_doc_int32, is_1to1)
 _MODEL_CACHE = {}  # (resolved_model_path, StaticModel_cls) -> StaticModel instance
 
 
@@ -77,11 +91,25 @@ def config():
         min_cos = max(-1.0, min(1.0, float(min_cos)))
     except (TypeError, ValueError):
         min_cos = DEFAULT_MIN_COS
+    dense_rrf_k = raw.get("dense_rrf_k", DEFAULT_DENSE_RRF_K)
+    try:
+        dense_rrf_k = max(1, int(dense_rrf_k))
+    except (TypeError, ValueError):
+        dense_rrf_k = DEFAULT_DENSE_RRF_K
+    section_vectors = raw.get("section_vectors", DEFAULT_SECTION_VECTORS)
+    if not isinstance(section_vectors, bool):
+        section_vectors = bool(section_vectors)
+    lex_gate = str(raw.get("lex_gate") or DEFAULT_LEX_GATE).lower()
+    if lex_gate not in VALID_LEX_GATES:
+        lex_gate = DEFAULT_LEX_GATE
     return {
         "enabled": bool(raw.get("enabled", False)),
         "model": str(raw.get("model") or DEFAULT_MODEL),
         "alpha": alpha,
         "min_cos": min_cos,
+        "dense_rrf_k": dense_rrf_k,
+        "section_vectors": section_vectors,
+        "lex_gate": lex_gate,
         "venv": str(raw.get("venv") or ""),
     }
 
@@ -145,26 +173,99 @@ def _clean_query(q):
     return " ".join(_OP_RE.sub(" ", str(q or "")).split())
 
 
-def doc_text(conn, doc_id, path):
-    """Compact doc-level prose representation: path tail | title | headings | intro body."""
-    tail = "/".join(path.replace("\\", "/").split("/")[-3:])
-    rows = conn.execute(
-        "select s.title, substr(f.body, 1, 1200) from secs s "
-        "left join fts f on f.rowid=s.id where s.doc=? order by s.id limit 6",
+def _clean_sec_body(title, body):
+    raw = body or ""
+    if not title or title == "(top)":
+        raw = _FRONTMATTER_RE.sub("", raw)
+    return " ".join(raw.split())
+
+
+def _sample_indices(n, cap):
+    if n <= cap:
+        return list(range(n))
+    if cap <= 1:
+        return [0]
+    return [int(round(i * (n - 1) / (cap - 1))) for i in range(cap)]
+
+
+def _doc_rows(conn, doc_id):
+    return conn.execute(
+        "select s.title, f.body from secs s "
+        "left join fts f on f.rowid=s.id where s.doc=? order by s.id limit 200",
         (doc_id,),
     ).fetchall()
-    title = (rows[0][0] if rows and rows[0][0] else "") or os.path.basename(path)
-    headings = " | ".join(r[0] for r in rows[1:] if r[0] and r[0] != "(top)")
-    body = (rows[0][1] if rows and rows[0][1] else "")
-    if len(body) < 300 and len(rows) > 1:
-        extra = " ".join((r[1] or "") for r in rows[1:])
-        body = (body + " " + extra)[:1200]
-    parts = [tail, title]
+
+
+def _build_doc_text_from_rows(rows, path):
+    """Full-coverage doc text: path tail | doc title | all headings | evenly sampled section bodies."""
+    tail = "/".join(path.replace("\\", "/").split("/")[-3:])
+    sec_titles = [r[0] for r in rows if r[0] and r[0] != "(top)"]
+    doc_title = sec_titles[0] if sec_titles else os.path.basename(path)
+    headings_parts = []
+    headings_len = 0
+    for t in sec_titles[1:]:
+        add_len = len(t) + (3 if headings_parts else 0)
+        if headings_len + add_len > MAX_HEADINGS_CHARS:
+            break
+        headings_parts.append(t)
+        headings_len += add_len
+    headings = " | ".join(headings_parts)
+
+    nonempty = []
+    for t, b in rows:
+        cb = _clean_sec_body(t, b)
+        if cb:
+            nonempty.append((t or "", cb))
+    tot_body = sum(len(cb) for _, cb in nonempty)
+    if tot_body <= MAX_DOC_TEXT_CHARS:
+        body_parts = [f"{t}: {cb}" if (t and t != "(top)") else cb for t, cb in nonempty]
+    else:
+        idxs = _sample_indices(len(nonempty), MAX_SECS_PER_DOC)
+        sampled = [nonempty[i] for i in idxs]
+        per_sec = max(160, MAX_DOC_TEXT_CHARS // len(sampled))
+        body_parts = []
+        for t, cb in sampled:
+            snip = cb[:per_sec]
+            body_parts.append(f"{t}: {snip}" if (t and t != "(top)") else snip)
+    body = " ".join(body_parts)
+    parts = [tail, doc_title]
     if headings:
         parts.append(headings)
     if body:
-        parts.append(" ".join(body.split())[:1200])
+        parts.append(body)
     return " | ".join(parts)
+
+
+def doc_text(conn, doc_id, path):
+    """Compact full-coverage doc-level prose representation across all sections (frontmatter stripped)."""
+    return _build_doc_text_from_rows(_doc_rows(conn, doc_id), path)
+
+
+def doc_texts_for_vectors(conn, doc_id, path, section_vectors=True):
+    """Return [full_doc_text, ...optional per-section texts] for v2 multi-vector MaxSim indexing."""
+    rows = _doc_rows(conn, doc_id)
+    texts = [_build_doc_text_from_rows(rows, path)]
+    if not section_vectors:
+        return texts
+    tail = "/".join(path.replace("\\", "/").split("/")[-3:])
+    sec_titles = [r[0] for r in rows if r[0] and r[0] != "(top)"]
+    doc_title = sec_titles[0] if sec_titles else os.path.basename(path)
+    cleaned = []
+    tot_body = 0
+    for t, b in rows:
+        cb = _clean_sec_body(t, b)
+        tot_body += len(cb)
+        if len(cb) >= MIN_SEC_BODY_CHARS:
+            cleaned.append((t or "", cb))
+    if len(cleaned) >= MULTI_VEC_MIN_SECS and tot_body > MULTI_VEC_MIN_BODY_CHARS:
+        for i in _sample_indices(len(cleaned), MAX_SECS_PER_DOC):
+            st, sb = cleaned[i]
+            parts = [tail, doc_title]
+            if st and st != "(top)":
+                parts.append(st)
+            parts.append(sb[:1200])
+            texts.append(" | ".join(parts))
+    return texts
 
 
 def _sub_env():
@@ -246,11 +347,12 @@ def encode_texts(texts, model_id=None, cfg=None):
 
 
 def build(conn, full=False, show=print, quiet=False):
-    """Build or incrementally update the prose-only doc-level semantic sidecar."""
+    """Build or incrementally update the prose-only semantic sidecar (v2: full-doc + optional section MaxSim)."""
     if quiet:
         show = lambda *_: None  # noqa: E731
     t0 = time.time()
     cfg = config()
+    use_sec_vecs = bool(cfg["section_vectors"])
     npy_p, meta_p = sidecar_paths()
     npy_p.parent.mkdir(parents=True, exist_ok=True)
     core.load_docs(conn)
@@ -261,45 +363,72 @@ def build(conn, full=False, show=print, quiet=False):
     ]
     if not prose_rows:
         show("semantic: no prose documents indexed")
-        return {"docs": 0, "encoded": 0, "reused": 0, "size_mb": 0.0, "build_s": 0.0}
+        return {"docs": 0, "vectors": 0, "encoded": 0, "reused": 0, "size_mb": 0.0, "build_s": 0.0}
 
     old_idx = {}
     old_vecs = None
     old_dim = 0
+    old_vec_doc = []
     if not full and npy_p.is_file() and meta_p.is_file():
         try:
             mdata = json.loads(meta_p.read_text(encoding="utf-8"))
-            if mdata.get("model") == cfg["model"] and mdata.get("version") == 1:
+            if (
+                mdata.get("model") == cfg["model"]
+                and mdata.get("version") == 2
+                and bool(mdata.get("section_vectors", False)) == use_sec_vecs
+            ):
                 old_docs = mdata.get("docs") or []
                 old_dim = int(mdata.get("dim") or 0)
+                old_vec_doc = mdata.get("vec_doc")
+                if not isinstance(old_vec_doc, list):
+                    old_vec_doc = list(range(len(old_docs)))
                 if _inproc_ok():
                     import numpy as np
                     old_vecs = np.load(npy_p)
                 else:
                     old_vecs = "subprocess"
+                rows_by_doc = collections.defaultdict(list)
+                for vi, di in enumerate(old_vec_doc):
+                    rows_by_doc[int(di)].append(vi)
                 for i, rec in enumerate(old_docs):
-                    if len(rec) >= 3:
-                        old_idx[(rec[1], rec[2])] = i
+                    if len(rec) >= 3 and i in rows_by_doc:
+                        old_idx[(rec[1], rec[2])] = rows_by_doc[i]
         except (OSError, ValueError, TypeError):
-            old_idx, old_vecs = {}, None
+            old_idx, old_vecs, old_vec_doc = {}, None, []
 
-    reuse_map = {}
-    to_enc_pos, to_enc_txt = [], []
+    vec_doc = []
+    reuse_dst, reuse_src = [], []
+    new_pos, new_texts = [], []
+    reused_docs = 0
+    encoded_docs = 0
     for pos, (did, path, sha, _mt) in enumerate(prose_rows):
-        oi = old_idx.get((path, sha))
-        if oi is not None and old_vecs is not None:
-            reuse_map[pos] = oi
+        old_rows = old_idx.get((path, sha))
+        if old_rows and old_vecs is not None:
+            for oi in old_rows:
+                reuse_dst.append(len(vec_doc))
+                reuse_src.append(oi)
+                vec_doc.append(pos)
+            reused_docs += 1
         else:
-            to_enc_pos.append(pos)
-            to_enc_txt.append(doc_text(conn, did, path))
+            txts = doc_texts_for_vectors(conn, did, path, section_vectors=use_sec_vecs)
+            for t in txts:
+                new_pos.append(len(vec_doc))
+                new_texts.append(t)
+                vec_doc.append(pos)
+            encoded_docs += 1
 
-    if not to_enc_pos and old_vecs is not None and len(reuse_map) == len(prose_rows):
-        if len(prose_rows) == len(old_idx):
-            sz_mb = npy_p.stat().st_size / (1024 * 1024)
-            dt = time.time() - t0
-            show(f"semantic: up to date ({len(prose_rows)} prose docs, {sz_mb:.1f} MB, {dt:.2f}s)")
-            return {"docs": len(prose_rows), "encoded": 0, "reused": len(prose_rows),
-                    "size_mb": round(sz_mb, 2), "build_s": round(dt, 2)}
+    if (
+        not new_pos
+        and old_vecs is not None
+        and reused_docs == len(prose_rows)
+        and len(prose_rows) == len(old_idx)
+        and len(vec_doc) == len(old_vec_doc)
+    ):
+        sz_mb = npy_p.stat().st_size / (1024 * 1024)
+        dt = time.time() - t0
+        show(f"semantic: up to date ({len(prose_rows)} prose docs, {len(vec_doc)} vecs, {sz_mb:.1f} MB, {dt:.2f}s)")
+        return {"docs": len(prose_rows), "vectors": len(vec_doc), "encoded": 0, "reused": reused_docs,
+                "size_mb": round(sz_mb, 2), "build_s": round(dt, 2)}
 
     # Build final matrix (in-process if numpy available, else delegate assembly to venv python).
     tmp_npy = npy_p.with_name(npy_p.name + ".tmp.npy")
@@ -307,9 +436,9 @@ def build(conn, full=False, show=print, quiet=False):
     if _inproc_ok():
         import numpy as np
         new_vecs = None
-        if to_enc_txt:
+        if new_texts:
             m = _get_model(cfg["model"])
-            nv = np.asarray(m.encode(to_enc_txt), dtype=np.float32)
+            nv = np.asarray(m.encode(new_texts), dtype=np.float32)
             if nv.ndim == 1:
                 nv = nv.reshape(1, -1)
             nv /= np.maximum(np.linalg.norm(nv, axis=1, keepdims=True), 1e-9)
@@ -317,13 +446,11 @@ def build(conn, full=False, show=print, quiet=False):
             dim = int(new_vecs.shape[1])
         else:
             dim = int(old_vecs.shape[1]) if old_vecs is not None else old_dim
-        out = np.zeros((len(prose_rows), dim), dtype=np.float16)
-        if reuse_map and old_vecs is not None:
-            dst_idx = np.asarray(list(reuse_map.keys()), dtype=np.int32)
-            src_idx = np.asarray(list(reuse_map.values()), dtype=np.int32)
-            out[dst_idx] = old_vecs[src_idx]
+        out = np.zeros((len(vec_doc), dim), dtype=np.float16)
+        if reuse_dst and old_vecs is not None:
+            out[np.asarray(reuse_dst, dtype=np.int32)] = old_vecs[np.asarray(reuse_src, dtype=np.int32)]
         if new_vecs is not None:
-            out[np.asarray(to_enc_pos, dtype=np.int32)] = new_vecs
+            out[np.asarray(new_pos, dtype=np.int32)] = new_vecs
         np.save(tmp_npy, out)
     else:
         vpy = _venv_python(cfg)
@@ -332,12 +459,12 @@ def build(conn, full=False, show=print, quiet=False):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
             json.dump({
                 "model": _resolve_model(cfg["model"]),
-                "total": len(prose_rows),
+                "total": len(vec_doc),
                 "old_npy": str(npy_p) if (old_vecs is not None and not full) else "",
-                "reuse_dst": list(reuse_map.keys()),
-                "reuse_src": list(reuse_map.values()),
-                "new_pos": to_enc_pos,
-                "new_texts": to_enc_txt,
+                "reuse_dst": reuse_dst,
+                "reuse_src": reuse_src,
+                "new_pos": new_pos,
+                "new_texts": new_texts,
                 "out": str(tmp_npy),
             }, tf)
             req_path = tf.name
@@ -357,21 +484,43 @@ def build(conn, full=False, show=print, quiet=False):
 
     os.replace(tmp_npy, npy_p)
     meta_obj = {
-        "version": 1,
+        "version": 2,
         "model": cfg["model"],
         "dim": dim,
+        "section_vectors": use_sec_vecs,
         "built": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "docs": [[did, p, sha, mt] for did, p, sha, mt in prose_rows],
+        "vec_doc": vec_doc,
     }
     tmp_meta.write_text(json.dumps(meta_obj), encoding="utf-8")
     os.replace(tmp_meta, meta_p)
     _MEM_CACHE.clear()
     sz_mb = npy_p.stat().st_size / (1024 * 1024)
     dt = time.time() - t0
-    show(f"semantic: built {len(prose_rows)} prose docs "
-         f"({len(to_enc_pos)} encoded, {len(reuse_map)} reused, {sz_mb:.1f} MB, {dt:.1f}s)")
-    return {"docs": len(prose_rows), "encoded": len(to_enc_pos), "reused": len(reuse_map),
+    show(f"semantic: built {len(prose_rows)} prose docs ({len(vec_doc)} vecs, "
+         f"{encoded_docs} encoded, {reused_docs} reused, {sz_mb:.1f} MB, {dt:.1f}s)")
+    return {"docs": len(prose_rows), "vectors": len(vec_doc), "encoded": encoded_docs, "reused": reused_docs,
             "size_mb": round(sz_mb, 2), "build_s": round(dt, 2)}
+
+
+def _load_sidecar(npy_p, meta_p):
+    import numpy as np
+    st = os.stat(npy_p)
+    ck = (str(npy_p), st.st_mtime, st.st_size)
+    if ck not in _MEM_CACHE:
+        _MEM_CACHE.clear()
+        vecs = np.load(npy_p).astype(np.float32)
+        mdata = json.loads(meta_p.read_text(encoding="utf-8"))
+        docs = mdata.get("docs") or []
+        raw_vd = mdata.get("vec_doc")
+        if isinstance(raw_vd, list):
+            vec_doc = np.asarray(raw_vd, dtype=np.int32)
+            is_1to1 = (len(vec_doc) == len(docs)) and bool(np.array_equal(vec_doc, np.arange(len(docs), dtype=np.int32)))
+        else:
+            vec_doc = np.arange(len(docs), dtype=np.int32)
+            is_1to1 = True
+        _MEM_CACHE[ck] = (vecs, docs, vec_doc, is_1to1)
+    return _MEM_CACHE[ck]
 
 
 def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=400, k=core.RRF_K, min_cos=None):
@@ -382,15 +531,8 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
         min_cos = DEFAULT_MIN_COS
     min_cos = float(min_cos)
 
-    st = os.stat(npy_p)
-    ck = (str(npy_p), st.st_mtime)
-    if ck not in _MEM_CACHE:
-        _MEM_CACHE.clear()
-        vecs = np.load(npy_p).astype(np.float32)
-        mdata = json.loads(meta_p.read_text(encoding="utf-8"))
-        _MEM_CACHE[ck] = (vecs, mdata.get("docs") or [])
-    vecs, docs = _MEM_CACHE[ck]
-    if not len(docs) or vecs.shape[0] != len(docs):
+    vecs, docs, vec_doc, is_1to1 = _load_sidecar(npy_p, meta_p)
+    if not len(docs) or vecs.shape[0] != len(vec_doc):
         return []
     clean_qs = [_clean_query(q) for q in queries]
     clean_qs = [q for q in clean_qs if q]
@@ -409,44 +551,62 @@ def _rank_inproc(queries, npy_p, meta_p, model_id, within="", since=None, top_m=
     qvs = qvs[valid] / norms[valid]
 
     w_low = within.lower() if within else ""
-    allowed = None
+    allowed_docs = None
+    sub_vecs, sub_vd = vecs, vec_doc
     if w_low or since_ts:
-        allowed = np.asarray([
-            i for i, (_did, p, _sha, mt) in enumerate(docs)
-            if (not w_low or w_low in p.lower()) and (not since_ts or (mt or 0) >= since_ts)
-        ], dtype=np.int32)
-        if not len(allowed):
+        mask = np.asarray([
+            (not w_low or w_low in p.lower()) and (not since_ts or (mt or 0) >= since_ts)
+            for (_did, p, _sha, mt) in docs
+        ], dtype=bool)
+        if not np.any(mask):
             return []
+        vec_mask = mask[vec_doc]
+        if not np.any(vec_mask):
+            return []
+        allowed_docs = mask
+        sub_vecs = vecs[vec_mask]
+        sub_vd = vec_doc[vec_mask]
 
-    sub_vecs = vecs[allowed] if allowed is not None else vecs
     sc = collections.Counter()
     max_cos = {}
+    n_docs = len(docs)
     for qv in qvs:
-        sims = sub_vecs @ qv
-        n_pick = min(max(top_m * 2, 200), len(sims))
+        v_sims = sub_vecs @ qv
+        if is_1to1 and allowed_docs is None:
+            doc_sims = v_sims
+        else:
+            doc_sims = np.full(n_docs, -2.0, dtype=np.float32)
+            np.maximum.at(doc_sims, sub_vd, v_sims)
+        n_pick = min(max(top_m * 2, 200), n_docs)
         if n_pick <= 0:
             continue
-        idx = np.argpartition(-sims, n_pick - 1)[:n_pick] if n_pick < len(sims) else np.arange(len(sims))
-        idx = idx[np.argsort(-sims[idx])]
-        seen_sha = {}
+        idx = np.argpartition(-doc_sims, n_pick - 1)[:n_pick] if n_pick < n_docs else np.arange(n_docs)
+        idx = idx[np.argsort(-doc_sims[idx])]
+        active_shas = set()
+        arch_shas = {}
         ordered = []
-        for local_j in idx:
-            sim = float(sims[local_j])
+        kept = 0
+        for j in idx:
+            sim = float(doc_sims[j])
             if sim < min_cos:
                 break
-            j = int(allowed[local_j]) if allowed is not None else int(local_j)
-            _did, p, sha, _mt = docs[j]
-            if sha in seen_sha:
-                prev_pos, prev_p = seen_sha[sha]
-                if core._is_archive_path(prev_p) and not core._is_archive_path(p):
-                    seen_sha[sha] = (prev_pos, p)
-                    ordered[prev_pos] = (p, sim)
-                continue
-            seen_sha[sha] = (len(ordered), p)
+            _did, p, sha, _mt = docs[int(j)]
+            if core._is_archive_path(p):
+                if sha in active_shas or sha in arch_shas:
+                    continue
+                arch_shas[sha] = len(ordered)
+            else:
+                prev_pos = arch_shas.pop(sha, None)
+                if prev_pos is not None:
+                    ordered[prev_pos] = None
+                    kept -= 1
+                active_shas.add(sha)
             ordered.append((p, sim))
-            if len(ordered) >= top_m:
+            kept += 1
+            if kept >= top_m:
                 break
-        for r, (p, sim) in enumerate(ordered, 1):
+        for r, item in enumerate((x for x in ordered if x is not None), 1):
+            p, sim = item
             sc[p] += 1.0 / (k + r)
             prev = max_cos.get(p)
             if prev is None or sim > prev:
@@ -489,8 +649,35 @@ def rank_queries(queries, within="", since=None, top_m=400, k=core.RRF_K):
         return []
 
 
+def _rank_units_inproc(query_text, npy_p, meta_p, model_id, prefs, excl, top_n=12):
+    import numpy as np
+    vecs, docs, vec_doc, _is_1to1 = _load_sidecar(npy_p, meta_p)
+    if not len(docs) or vecs.shape[0] != len(vec_doc):
+        return []
+    cand_doc = np.asarray([
+        (p not in excl and p.startswith(prefs)) for (_d, p, _s, _m) in docs
+    ], dtype=bool)
+    if not np.any(cand_doc):
+        return []
+    vec_mask = cand_doc[vec_doc]
+    if not np.any(vec_mask):
+        return []
+    m = _get_model(model_id)
+    qv = np.asarray(m.encode([query_text]), dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(qv))
+    if norm < 1e-8:
+        return []
+    qv /= norm
+    v_sims = vecs[vec_mask] @ qv
+    doc_sims = np.full(len(docs), -2.0, dtype=np.float32)
+    np.maximum.at(doc_sims, vec_doc[vec_mask], v_sims)
+    cand_idx = np.flatnonzero(cand_doc)
+    order = cand_idx[np.argsort(-doc_sims[cand_idx])[:top_n]]
+    return [docs[int(j)][1] for j in order]
+
+
 def rank_in_units(query_text, unit_prefixes, exclude=(), top_n=12):
-    """Rank prose docs under `unit_prefixes` by cosine similarity to `query_text`."""
+    """Rank prose docs under `unit_prefixes` by cosine similarity (MaxSim for v2) to `query_text`."""
     cfg = config()
     npy_p, meta_p = sidecar_paths()
     if not (cfg["enabled"] and npy_p.is_file() and meta_p.is_file() and unit_prefixes):
@@ -502,19 +689,7 @@ def rank_in_units(query_text, unit_prefixes, exclude=(), top_n=12):
         return []
     try:
         if _inproc_ok():
-            import numpy as np
-            from model2vec import StaticModel
-            vecs = np.load(npy_p).astype(np.float32)
-            docs = json.loads(meta_p.read_text(encoding="utf-8")).get("docs") or []
-            cand = [i for i, (_d, p, _s, _m) in enumerate(docs) if p not in excl and p.startswith(prefs)]
-            if not cand:
-                return []
-            m = StaticModel.from_pretrained(_resolve_model(cfg["model"]))
-            qv = np.asarray(m.encode([clean_q]), dtype=np.float32).reshape(-1)
-            qv /= max(float(np.linalg.norm(qv)), 1e-9)
-            sims = vecs[cand] @ qv
-            order = np.argsort(-sims)[:top_n]
-            return [docs[cand[int(j)]][1] for j in order]
+            return _rank_units_inproc(clean_q, npy_p, meta_p, cfg["model"], prefs, excl, top_n=top_n)
         vpy = _venv_python(cfg)
         if not vpy:
             return []
@@ -554,10 +729,14 @@ def status(conn=None, show=print):
             mdata = json.loads(meta_p.read_text(encoding="utf-8"))
             sz_mb = npy_p.stat().st_size / (1024 * 1024)
             n_docs = len(mdata.get("docs") or [])
+            vd = mdata.get("vec_doc")
+            n_vecs = len(vd) if isinstance(vd, list) else n_docs
+            vec_info = f", {n_vecs} vecs" if n_vecs > n_docs else ""
             built = mdata.get("built") or "?"
             state = "on" if cfg["enabled"] else "off"
-            show(f"semantic: {state} · model={mdata.get('model')} · {n_docs} prose docs · "
-                 f"{sz_mb:.1f} MB fp16 · alpha={cfg['alpha']} · built={built} · runtime={rt}")
+            show(f"semantic: {state} · model={mdata.get('model')} · {n_docs} prose docs{vec_info} · "
+                 f"{sz_mb:.1f} MB fp16 · alpha={cfg['alpha']} · k_d={cfg['dense_rrf_k']} · "
+                 f"gate={cfg['lex_gate']} · built={built} · runtime={rt}")
             return 0
         except (OSError, ValueError):
             pass
@@ -671,20 +850,11 @@ def _cli_helper(argv):
         return 0
     if cmd == "_rank_units":
         req = json.loads(sys.stdin.read())
-        vecs = np.load(req["npy"]).astype(np.float32)
-        docs = json.loads(Path(req["meta"]).read_text(encoding="utf-8")).get("docs") or []
-        prefs = tuple(req["prefixes"])
-        excl = set(req.get("exclude") or ())
-        cand = [i for i, (_d, p, _s, _m) in enumerate(docs) if p not in excl and p.startswith(prefs)]
-        if not cand:
-            print("[]")
-            return 0
-        m = StaticModel.from_pretrained(req["model"])
-        qv = np.asarray(m.encode([req["query"]]), dtype=np.float32).reshape(-1)
-        qv /= max(float(np.linalg.norm(qv)), 1e-9)
-        sims = vecs[cand] @ qv
-        order = np.argsort(-sims)[:int(req.get("top_n", 12))]
-        print(json.dumps([docs[cand[int(j)]][1] for j in order]))
+        rows = _rank_units_inproc(
+            req["query"], Path(req["npy"]), Path(req["meta"]), req["model"],
+            tuple(req["prefixes"]), set(req.get("exclude") or ()), top_n=int(req.get("top_n", 12)),
+        )
+        print(json.dumps(rows))
         return 0
     raise SystemExit(f"unknown semantic helper command: {cmd}")
 

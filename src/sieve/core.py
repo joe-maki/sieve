@@ -158,9 +158,11 @@ CFG = Config()
 
 def reload(path=None):
     """Re-read the config (tests and `sieve init` use this)."""
-    global CFG
+    global CFG, _DOCS_KEY
     CFG = Config(path or CONFIG_PATH)
     _SUBDIRS.clear()
+    _DOCS.clear()
+    _DOCS_KEY = None
     return CFG
 
 
@@ -499,6 +501,7 @@ def build(c, full=False, verbose=True, wait=None):
         raise
     else:
         if dirty:
+            load_docs(c)
             try:
                 from . import semantic as SEM
                 if SEM.is_active():
@@ -554,7 +557,7 @@ def _build(c, full, verbose):
             sid = c.execute("insert into secs(doc,crumb,title,line) values(?,?,?,?)",
                             (doc, crumb, title, line)).lastrowid
             c.execute("insert into fts(rowid,path,crumb,title,body) values(?,?,?,?,?)",
-                      (sid, re.sub(r"[/_.\-]", " ", p.replace(HOME, "")), crumb, title, body))
+                      (sid, _fts_path(p), crumb, title, body))
         if dmeta.get("visual_regions"):
             vis_cfg = CFG.data.get("visual")
             if isinstance(vis_cfg, dict) and vis_cfg.get("enabled"):
@@ -825,14 +828,54 @@ _LINK_RES = [re.compile(r"\[[^\]\n]*\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)"),   
 
 _DOT_ALPHA_RE = re.compile(r"\.[A-Za-z]")
 _DOCS = set()
+_DOCS_KEY = None
+
+
+def _conn_db_key(c):
+    try:
+        rows = c.execute("PRAGMA database_list").fetchall()
+        db_file = next((r[2] for r in rows if r[1] == "main"), "") or ""
+    except sqlite3.OperationalError:
+        db_file = ""
+    return (id(c), db_file)
 
 
 def load_docs(c):
     """Remember which files are indexed: an indexed file is a document whatever its extension, so an
     HTML report counts as a document while an HTML page in a bulk folder counts as data."""
+    global _DOCS_KEY
     _DOCS.clear()
     _DOCS.update(p for (p,) in c.execute("select path from docs"))
     _WT_ROOTS[:] = [p for (p,) in c.execute("select path from worktrees")]
+    _DOCS_KEY = _conn_db_key(c)
+
+
+def ensure_docs(c):
+    """Lazily populate `_DOCS` for direct/read-only callers that skip `refresh()`."""
+    if not _DOCS or _DOCS_KEY != _conn_db_key(c):
+        try:
+            load_docs(c)
+        except sqlite3.OperationalError:
+            pass
+
+
+def _fts_path(p):
+    """Root-relative tokenized path for `fts.path` so ancestor directories don't dilute BM25."""
+    r = root_of(p)
+    if r:
+        r_clean = r.rstrip("/")
+        base = os.path.basename(r_clean)
+        rel = p[len(r_clean):].lstrip("/")
+        shown = f"{base}/{rel}" if base else rel
+    else:
+        shown = p.replace(HOME, "").lstrip("/")
+    return re.sub(r"[/_.\-]", " ", shown)
+
+
+PROSE = {
+    ".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org",
+    ".docx", ".pptx", ".pdf", ".xlsx", ".csv", ".tsv",
+}
 
 
 def worktree_copies(c):
@@ -845,9 +888,6 @@ def worktree_copies(c):
             copy_of[p] = (t, branch)
             newer[t].append((p, branch, mt))
     return newer, copy_of
-
-
-PROSE = {".md", ".markdown", ".html", ".htm", ".txt", ".rst", ".org", ".docx", ".pptx", ".pdf"}
 
 
 def kind_of(path):
@@ -1192,8 +1232,17 @@ def parse_query(query, all_terms=False):
     """
     items = re.findall(r'\([^()]+\)|"[^"]+"|\S+', query)
     paren_count = sum(1 for t in items if t.startswith("(") and t.endswith(")"))
-    is_grouped = any((t.startswith("(") and t.endswith(")") and "|" in t)
-                     or (not t.startswith('"') and "|" in t) for t in items) or paren_count >= 2
+    has_pipe_group = any(
+        (t.startswith("(") and t.endswith(")") and "|" in t) or (not t.startswith('"') and "|" in t)
+        for t in items
+    )
+    compact_parens = (
+        paren_count >= 2
+        and len(items) <= 6
+        and not re.search(r"[.;:?!]", query)
+        and all(len(t) <= 60 for t in items if t.startswith("(") and t.endswith(")"))
+    )
+    is_grouped = has_pipe_group or compact_parens
     if is_grouped:
         groups = []
         for t in items:
@@ -1317,21 +1366,19 @@ def _rank_raw(c, query, within="", since=None, all_terms=False):
             used_q = fallback
         except sqlite3.OperationalError:
             return [], False, ""
-    docs, shas = collections.OrderedDict(), {}
+    docs, active_shas, arch_shas = collections.OrderedDict(), set(), {}
     for path, mt, sha, did, sid, crumb, title, line in rows:
         if path not in docs:
-            prev = shas.get(sha)
-            if prev is not None:
-                # Identical copy elsewhere: prefer a non-archive path over an archive/old copy.
-                if _is_archive_path(prev) and not _is_archive_path(path):
-                    docs[path] = (mt, did, [])
-                    shas[sha] = path
-                    docs.pop(prev, None)
-                else:
+            if _is_archive_path(path):
+                if sha in active_shas or sha in arch_shas:
                     continue
+                arch_shas[sha] = path
             else:
-                shas[sha] = path
-                docs[path] = (mt, did, [])
+                prev_arch = arch_shas.pop(sha, None)
+                if prev_arch is not None:
+                    docs.pop(prev_arch, None)
+                active_shas.add(sha)
+            docs[path] = (mt, did, [])
         docs[path][2].append((sid, crumb, title, line))
     return [(p, mt, len(ss), did, ss) for p, (mt, did, ss) in docs.items()], len(rows) == SECTION_CAP, used_q
 
@@ -1382,6 +1429,7 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     `alpha * dense_rrf` over prose docs.
     Returns [(path, mtime, n_hits, sections, score, [(wording index, rank)])] and the cap flag.
     """
+    ensure_docs(c)
     score, raw_lex, rare_bonus = collections.Counter(), collections.Counter(), collections.Counter()
     best, hit_by, capped = {}, collections.defaultdict(list), False
     stale_mult = float(CFG.data.get("stale_demote", 1.0))
@@ -1427,29 +1475,64 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
     # Zero-lexical structured-ID/code guard: suppress dense-only injection on absent IDs/literals.
     if not score and _is_structured_only_queries(queries):
         return [], capped
-    # Optional decoupled local semantic RRF fusion (prose-only doc embeddings).
+    # Optional decoupled local semantic RRF fusion (prose-only doc / section MaxSim embeddings).
     if semantic and not all_terms:
         from . import semantic as SEM
         if SEM.is_active():
             sem_cfg = SEM.config()
             alpha = sem_cfg["alpha"]
             min_cos = float(sem_cfg.get("min_cos", 0.25))
+            den_k = max(1, int(sem_cfg.get("dense_rrf_k", 60)))
+            lex_gate = str(sem_cfg.get("lex_gate", "auto")).lower()
+            if lex_gate == "auto":
+                lex_gate = "adaptive"
             den = SEM.rank_queries(queries, within=within, since=since, k=RRF_K)
             if den:
-                # Re-score lexical list from raw (un-demoted) lexical ranks, fuse alpha * dense RRF,
-                # then apply stale_mult and DATA_DEMOTE post-fusion while preserving rare_bonus.
-                lex_top = [p for p, _ in raw_lex.most_common(400)]
-                lex_rrf = {p: 1.0 / (RRF_K + r) for r, p in enumerate(lex_top, 1)}
-                den_rrf = {}
+                # Preserve normalized multi-wording lexical margins instead of flattening to rank-only RRF.
+                n_q = max(1, len(queries))
+                lex_top = raw_lex.most_common(400)
+                lex_rrf = {p: sc / n_q for p, sc in lex_top}
+                den_ranks = {}
                 den_cos = {}
+                top_den_cos = -1.0
                 for r, item in enumerate(den[:400], 1):
                     if len(item) >= 3:
-                        p, _ds, mc = item[0], item[1], item[2]
-                        den_cos[p] = float(mc)
+                        p, _ds, mc = item[0], item[1], float(item[2])
+                        den_cos[p] = mc
+                        if mc > top_den_cos:
+                            top_den_cos = mc
                     else:
                         p, _ds = item[0], item[1]
-                    den_rrf[p] = alpha / (RRF_K + r)
+                    den_ranks[p] = r
                 demote_all = not wants_data(queries)
+                # Confidence-gated fusion (adaptive alpha or protected lexical #1).
+                alpha_eff = alpha
+                lex1_p = None
+                if lex_gate in ("adaptive", "protect") and lex_rrf:
+                    lex_eff = []
+                    for p, lsc in lex_rrf.items():
+                        s_m = stale_mult if p in stale_paths else 1.0
+                        m_p = s_m
+                        if demote_all and kind_of(p) == "data" and p not in rare_bonus:
+                            m_p *= DATA_DEMOTE
+                        lex_eff.append((lsc * m_p + rare_bonus.get(p, 0.0) * s_m, p))
+                    lex_eff.sort(reverse=True)
+                    s1, p1 = lex_eff[0]
+                    s2 = lex_eff[1][0] if len(lex_eff) > 1 else 0.0
+                    p1_trusted = (p1 not in stale_paths) and (kind_of(p1) != "data" or p1 in rare_bonus)
+                    if p1_trusted and s1 > 0:
+                        lex1_p = p1
+                        if lex_gate == "adaptive":
+                            ratio = s1 / max(s2, 1e-9)
+                            lex1_cos = den_cos.get(p1, 0.0)
+                            has_den_edge = (top_den_cos >= 0.0) and ((top_den_cos - lex1_cos) >= 0.12)
+                            n_r1 = sum(1 for _, rr in hit_by.get(p1, ()) if rr == 1)
+                            strong_consensus = (ratio >= 1.20) or (
+                                len(hit_by.get(p1, ())) >= max(2, (len(queries) + 1) // 2) and n_r1 >= 1
+                            )
+                            if strong_consensus and not has_den_edge:
+                                alpha_eff = alpha * 0.4
+                den_rrf = {p: alpha_eff / (den_k + r) for p, r in den_ranks.items()}
                 fused = collections.Counter()
                 for p in set(lex_rrf) | set(den_rrf):
                     if p not in best and p in den_cos and den_cos[p] < min_cos:
@@ -1460,6 +1543,17 @@ def rank_many(c, queries, within="", since=None, all_terms=False, hydrate_top=30
                         mult *= DATA_DEMOTE
                     rb = rare_bonus.get(p, 0.0) * s_mult
                     fused[p] = (lex_rrf.get(p, 0.0) + den_rrf.get(p, 0.0)) * mult + rb
+                if lex_gate == "protect" and lex1_p is not None and lex1_p in fused:
+                    p1_score = fused[lex1_p]
+                    p1_cos = den_cos.get(lex1_p, 0.0)
+                    blocked = [
+                        (fsc, p) for p, fsc in fused.items()
+                        if p != lex1_p and fsc > p1_score and (den_cos.get(p, 0.0) - p1_cos) < 0.12
+                    ]
+                    if blocked:
+                        blocked.sort(reverse=True)
+                        for idx_b, (_fsc, p) in enumerate(blocked):
+                            fused[p] = p1_score - 1e-9 * (idx_b + 1)
                 # Preserve lexical tail beyond top 400
                 for p, sc in score.items():
                     if p not in fused:

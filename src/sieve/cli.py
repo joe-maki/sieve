@@ -3,7 +3,7 @@
   sieve init FOLDER [FOLDER ...]       write a config that indexes these folders, then build
   sieve add-root FOLDER                index one more folder
   sieve discover [ACTION] [PATH ...]   watch configured dirs for new projects (run|list|status|baseline|ignore|unignore)
-  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms] [--no-semantic]
+  sieve find "wording" ["other wording" ...] [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--all-terms] [--no-semantic] [--snippets]
   sieve lineage FILE                   what it cites, what cites it, data beside it, status words
   sieve stale FILE                     its claims beside the disk: folder dates and counts, newer docs and citers
   sieve usage [--days 14]              what the local usage log shows (calls, wordings, follow-ups)
@@ -210,10 +210,13 @@ def cmd_find(c, a):
               + (" · newest first (--recent)" if a.recent else ""))
     hubs, stale, returned = [], [], []
     wt_newer, wt_copy = core.worktree_copies(c)
-    from . import visual as VIS
-    meta_by_path = core.doc_meta_map(c, [r[0] for r in pool[:a.n]])
-    vis_by_path = core.visual_counts_map(c, [r[0] for r in pool[:a.n]])
-    vis_ext_by_path = VIS.extracted_counts_map(c, [r[0] for r in pool[:a.n]])
+    from . import catalog as CAT, visual as VIS
+    top_paths = [r[0] for r in pool[:a.n]]
+    show_snippets = bool(getattr(a, "snippets", False) or core.CFG.data.get("find_snippets", False))
+    census_map = CAT.load_census(c, top_paths)
+    meta_by_path = core.doc_meta_map(c, top_paths)
+    vis_by_path = core.visual_counts_map(c, top_paths)
+    vis_ext_by_path = VIS.extracted_counts_map(c, top_paths)
     today_ts = datetime.datetime.combine(datetime.date.today(), datetime.time()).timestamp()
     for path, mt, hits, ss, sc, by in pool[:a.n]:
         returned.append([path.replace(core.HOME, "~"), [line for _, _, line, _, _ in ss[:2]]])
@@ -266,9 +269,15 @@ def cmd_find(c, a):
         if rt:
             extra.append(rt)
         print(f"   [{core.tag(lin)}{' · ' + ' · '.join(extra) if extra else ''}]")
-        for crumb, title, line, snip, num in ss[:2]:
-            print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
-            print("      " + " ".join(snip.split())[:260])
+        cen = census_map.get(path)
+        if cen and not cen.get("error"):
+            span = CAT.match_span(c, path, a.queries, cen)
+            for cl in CAT.format_census_lines(cen, span):
+                print(cl)
+        if show_snippets:
+            for crumb, title, line, snip, num in ss[:2]:
+                print(f"   :{line} #{num}  {(crumb + ' > ') if crumb else ''}{title}"[:200])
+                print("      " + " ".join(snip.split())[:260])
     shown = {r[0] for r in pool[:a.n]}
     rest = collections.Counter(core.group(r[0]) for r in ranked[:200] if r[0] not in shown)
     print(f"\n{len(ranked)} documents matched{' (section cap reached)' if capped else ''}, "
@@ -766,6 +775,8 @@ def main(argv=None):
     f.add_argument("--since")
     f.add_argument("--recent", action="store_true", help="the 50 most relevant, newest first")
     f.add_argument("--no-semantic", action="store_true", help="skip the optional local semantic sidecar")
+    f.add_argument("--snippets", action="store_true",
+                   help="also print matching section snippets (default: compact file-level catalog)")
     stl = sp.add_parser("stale", help="is this document still true on disk? claims beside folders and newer docs")
     stl.add_argument("file")
     g = sp.add_parser("gaps", help="matching sections the agent never read, and what summaries don't carry")

@@ -28,11 +28,11 @@ newest of the top 30: ~/projects/shop-app/runs/2026-03-02-load-test/REPORT.md (2
 
 ~/projects/shop-app/runs/2026-03-02-load-test/REPORT.md  (2026-03-04, 6 section hits, wordings 1,2)
    [near-data · data: 2 cited, 14 beside · cited by 3]
-   :41  Load test > Results
-      …p95 «latency» rose to 840 ms at 200 concurrent users; the «timeout» errors came from the pool…
+   census: role=evaluation · 312L (~4200 tok, 8 secs) · 2 tbl (18 rows) · 14 nums · 3 IDs · matches span L28–L295
+   nuance-sections: Follow-up 1 (:210), Revised Conclusion (:275)
 ```
 
-Lineage tags show where a file sits in the chain of evidence: `near-data` cites or sits beside data files, `synthesis` summarizes other documents, and `note` is neither.
+By default `sieve find` emits this compact file-level catalog (`census:`, multi-day correspondence `dates=`, match span, and `nuance-sections:` headings) instead of inline snippets so results stay compact and point you at the full file/nuance sections; pass `--snippets` (or set `"find_snippets": true`) when you also want text excerpts. Lineage tags show where a file sits in the chain of evidence: `near-data` cites or sits beside data files, `synthesis` summarizes other documents, and `note` is neither.
 
 ## Pair with `scribe`
 

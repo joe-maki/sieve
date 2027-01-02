@@ -749,3 +749,89 @@ class LexicalQueries(unittest.TestCase):
                     c.close()
             finally:
                 core.CFG, core.HOME = old_cfg, old_home
+
+    def test_quick_gains_parse_guard_table_chunking_and_active_sha_and_fts_path(self):
+        # #6 Guarded parse_query: compact parens stay grouped; natural prose with parens stays flat
+        _, _, gr_ok = core.parse_query("(alpha beta) (gamma delta)")
+        self.assertEqual(len(gr_ok), 2)
+        _, fb_nat, gr_nat = core.parse_query(
+            "Based on the management files (including training, attendance, and schedules) draft a summary (1) now."
+        )
+        self.assertEqual(gr_nat, [])
+        self.assertIsNone(fb_nat)
+
+        # #3 Markdown table chunking: large 30-row table splits with repeating header & accurate line nums;
+        #    small 5-row table and fenced pipe blocks stay unsplit
+        big_rows = [f"| Row-{i} | Account-{i} | {i * 10} |" for i in range(1, 31)]
+        md_text = (
+            "# Accounts\n\n"
+            "## Big Table\n\n"
+            "| ID | Name | Value |\n| --- | --- | --- |\n"
+            + "\n".join(big_rows)
+            + "\n\n## Small Table\n\n"
+            "| A | B |\n| --- | --- |\n"
+            + "\n".join(f"| {i} | {i} |" for i in range(1, 6))
+            + "\n\n## Fenced\n\n```markdown\n| H1 | H2 |\n| --- | --- |\n"
+            + "\n".join(f"| f{i} | g{i} |" for i in range(1, 16))
+            + "\n```\n"
+        )
+        secs = doc_sections("accounts.md", md_text)
+        big_chunks = [s for s in secs if s[1].startswith("Big Table · rows ")]
+        self.assertEqual(len(big_chunks), 3)
+        for ch_idx, (_cr, ch_t, ch_ln, ch_body) in enumerate(big_chunks):
+            self.assertIn("| ID | Name | Value |", ch_body)
+            self.assertEqual(ch_ln, 7 + ch_idx * 10)  # 1-based line of first data row in source
+        self.assertEqual([s for s in secs if s[1].startswith("Small Table · rows ")], [])
+        self.assertEqual([s for s in secs if s[1].startswith("Fenced · rows ")], [])
+
+        # #1 lazy ensure_docs, #4 root-relative fts.path, #5 active-vs-active SHA kept alongside archive dedup
+        with tempfile.TemporaryDirectory() as td:
+            t = os.path.realpath(td)
+            r = os.path.join(t, "deep_ancestor_xyz", "myroot")
+            dup_body = "# Shared\nUnique token qg_dup_token_88 appears here.\n"
+            act1 = write(r, "proj_a/doc.md", dup_body)
+            act2 = write(r, "proj_b/doc.md", dup_body)
+            arch = write(r, "archive/doc.md", dup_body)
+            txt_p = write(r, "notes/memo.txt", "Unique token qg_txt_kind_77 quarterly review notes.\n")
+            md_p = write(r, "notes/memo.md", "Unique token qg_txt_kind_77 quarterly review notes.\n")
+            cfgp = os.path.join(t, "config.json")
+            Path(cfgp).write_text(json.dumps({"roots": [r], "index": os.path.join(t, "i.sqlite")}))
+            old_cfg, old_home = core.CFG, core.HOME
+            core.HOME = t
+            core.reload(cfgp)
+            try:
+                c_w, _ = core.connect()
+                core.build(c_w, verbose=False)
+                # #4 ancestor folder stripped; root basename + relpath kept
+                fpath = c_w.execute(
+                    "select f.path from fts f join secs s on s.id=f.rowid join docs d on d.id=s.doc where d.path=?",
+                    (txt_p,),
+                ).fetchone()[0]
+                self.assertNotIn("deep_ancestor_xyz", fpath)
+                self.assertNotIn("deep ancestor xyz", fpath)
+                self.assertIn("myroot notes memo txt", fpath)
+                c_w.close()
+
+                # #1 fresh read-only connection without calling load_docs()
+                import sqlite3
+                core._DOCS.clear()
+                core._DOCS_KEY = None
+                c_ro = sqlite3.connect(f"file:{os.path.join(t, 'i.sqlite')}?mode=ro", uri=True)
+                try:
+                    ranked_txt, _ = core.rank_many(c_ro, ["qg_txt_kind_77 quarterly review"], semantic=False)
+                    self.assertEqual(core.kind_of(txt_p), "doc")
+                    scores = {p: sc for p, _, _, _, sc, _ in ranked_txt}
+                    self.assertGreater(scores[txt_p], 0.9 / (core.RRF_K + 2))
+                    for r_i, (rp, *_) in enumerate(ranked_txt, 1):
+                        if rp in (txt_p, md_p):
+                            self.assertAlmostEqual(scores[rp], 1.0 / (core.RRF_K + r_i), places=6)
+
+                    # #5 both active copies kept; archive copy excluded
+                    ranked_dup, _ = core.rank(c_ro, "qg_dup_token_88")
+                    dup_paths = {p for p, *_ in ranked_dup}
+                    self.assertEqual(dup_paths, {act1, act2})
+                    self.assertNotIn(arch, dup_paths)
+                finally:
+                    c_ro.close()
+            finally:
+                core.CFG, core.HOME = old_cfg, old_home

@@ -11,7 +11,7 @@ Markdown follows markdown.py. Other formats get sections that suit them:
 import datetime, json, os, re
 from html.parser import HTMLParser
 
-from .markdown import sections as md_sections
+from .markdown import chunk_tables as md_chunk_tables, sections as md_sections
 
 WINDOW = 80
 MARKDOWN = {".md", ".markdown"}
@@ -252,7 +252,7 @@ def json_sections(text):
 def doc_sections(path, text):
     ext = os.path.splitext(path)[1].lower()
     if ext in MARKDOWN:
-        return md_sections(text)
+        return _windows(md_chunk_tables(md_sections(text)), 0)
     if ext in (".html", ".htm"):
         return html_sections(text)
     if ext in (".yaml", ".yml"):

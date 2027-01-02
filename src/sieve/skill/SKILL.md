@@ -158,7 +158,8 @@ Rules:
 ## Quick lookup
 
 ```
-sieve find "(topic|syn*) (facet|term*)" "(other|syn*) (metric|doc*)" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent]
+sieve find "(topic|syn*) (facet|term*)" "(other|syn*) (metric|doc*)" [-n 15] [--in PATH_PART] [--since YYYY-MM-DD] [--recent] [--snippets]
+# find returns a compact file-level catalog (census:, dates=, matches span, nuance-sections:) by default; --snippets adds inline excerpts
 sieve show FILE LINE        # the section a hit points at (or `sieve show FILE '#N'`, section N)
 sieve tree FILE             # outline: section numbers, lines, titles
 sieve lineage FILE          # what it cites, what cites it, data beside it, path to data, status words, cited paths missing now
@@ -181,6 +182,8 @@ before the results: the page that summarises them, then the records, each with i
   is where the records stop: read those documents with sieve as usual.
 - **Records are claims, not evidence.** A `✓` record is a good map, and its cites are the evidence. For anything you
   pass on, open the cited `path:lines`. A `⚑` record may be stale: read its cited lines before relying on it.
+  A `⚑ early cite (L… of …L) — later nuance: …` warning beside a cite means the record pins early lines of a long
+  document containing later reversal/exception/amendment sections: open those too.
 - **Below record grain, go to the documents**: a table row, a procedure, a config value, a number a record doesn't
   state, or work in projects the records don't cover.
 - No block means no record matched the wordings. It is not a miss: search as usual.

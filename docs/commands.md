@@ -8,7 +8,7 @@ Complete CLI reference for `sieve`. Run `sieve <command> --help` for live usage 
 
 | Command | Description |
 |---|---|
-| `sieve find WORDING [WORDING ...]` | Rank documents across one or more grouped probes or plain wordings. Prints the `RECORDED` block (when configured), lineage tags, recency header, `LINKED UNITS`, `PAST ROUTES`, and suggested next steps. |
+| `sieve find WORDING [WORDING ...]` | Rank documents across one or more grouped probes or plain wordings. Prints the `RECORDED` block (with early-cite nuance warnings when configured), lineage tags, a compact file-level catalog (`census:`, `dates=`, `matches span`, `nuance-sections:`), recency header, `LINKED UNITS`, `PAST ROUTES`, and suggested next steps. |
 | `sieve wide "QUESTION" -w W1 [W2 ...]` | Run a two-step survey search ("wide cast"): pick related units from the project map, then select documents from a ranked shelf of matching excerpts. |
 | `sieve wide --next RUN` | Advance a multi-step wide cast after a subagent writes its picks. |
 | `sieve show FILE LINE\|#N` | Print the section containing `LINE`, or section number `#N`. Supports `.docx`, `.xlsx`, `.pptx`, and `.pdf` when enabled. |
@@ -24,6 +24,7 @@ Complete CLI reference for `sieve`. Run `sieve <command> --help` for live usage 
 | `--recent` | off | Sort the top 50 matching documents newest first. |
 | `--all-terms` | off | Require every term in a wording to match. |
 | `--no-semantic` | off | Skip the optional local semantic sidecar for this call. |
+| `--snippets` | off | Also print inline matching section snippets (or set `"find_snippets": true` in `config.json`). |
 
 ### `sieve wide` flags
 

@@ -13,6 +13,7 @@ import re
 
 _HEADER = re.compile(r"^(#{1,6})\s+(.+)$")
 _BOLD = re.compile(r"^\*\*(.+?)\*\*\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
 
 def _non_heading_lines(lines):
@@ -67,4 +68,84 @@ def sections(text):
             stack.pop()
         out.append((" > ".join(t for t, _ in stack), title, line, body))
         stack.append((title, level))
+    return out
+
+
+def chunk_tables(secs, chunk_rows=10, min_rows=13):
+    """Split large GFM pipe tables (>= min_rows data rows) into header-repeating row chunks.
+
+    Sections without qualifying tables are returned unchanged. Fenced code blocks (``` or ~~~)
+    are never treated as tables.
+    """
+    out = []
+    for crumb, title, start_line, body in secs:
+        lines = body.split("\n")
+        n = len(lines)
+        fence = None
+        i = 0
+        seg_start = 0
+        parts = []
+        split_any = False
+        while i < n:
+            s = lines[i].strip()
+            if s.startswith(("```", "~~~")):
+                marker = s[:3]
+                if fence is None:
+                    fence = marker
+                elif fence == marker:
+                    fence = None
+                i += 1
+                continue
+            if (
+                fence is None
+                and "|" in lines[i]
+                and i + 1 < n
+                and _MD_TABLE_SEP_RE.match(lines[i + 1])
+            ):
+                j = i + 2
+                while j < n:
+                    sj = lines[j].strip()
+                    if not sj or sj.startswith(("```", "~~~")) or "|" not in lines[j]:
+                        break
+                    j += 1
+                data_rows = lines[i + 2:j]
+                if len(data_rows) >= min_rows:
+                    split_any = True
+                    prefix = lines[seg_start:i]
+                    nonempty_pre = [ln.strip() for ln in prefix if ln.strip()]
+                    if nonempty_pre:
+                        first_pre_idx = next(k for k in range(seg_start, i) if lines[k].strip())
+                        is_lone_heading = (
+                            seg_start == 0
+                            and len(nonempty_pre) == 1
+                            and (bool(_HEADER.match(nonempty_pre[0])) or bool(_BOLD.match(nonempty_pre[0])))
+                        )
+                        if not is_lone_heading:
+                            pre_text = "\n".join(prefix).strip()
+                            pre_title = title if seg_start == 0 else f"{title} · cont."
+                            parts.append((crumb, pre_title, start_line + first_pre_idx, pre_text))
+                    header_line = lines[i]
+                    sep_line = lines[i + 1]
+                    for offset in range(0, len(data_rows), chunk_rows):
+                        sl = data_rows[offset:offset + chunk_rows]
+                        r_start = offset + 1
+                        r_end = offset + len(sl)
+                        chunk_line = start_line + (i + 2 + offset)
+                        chunk_body = "\n".join([header_line, sep_line] + sl)
+                        parts.append((crumb, f"{title} · rows {r_start}-{r_end}", chunk_line, chunk_body))
+                    seg_start = j
+                    i = j
+                    continue
+                i = j
+                continue
+            i += 1
+        if not split_any:
+            out.append((crumb, title, start_line, body))
+            continue
+        if seg_start < n:
+            trail = lines[seg_start:]
+            if any(ln.strip() for ln in trail):
+                first_tr_idx = next(k for k in range(seg_start, n) if lines[k].strip())
+                parts.append((crumb, f"{title} · cont.", start_line + first_tr_idx, "\n".join(trail).strip()))
+        out.extend(parts)
     return out

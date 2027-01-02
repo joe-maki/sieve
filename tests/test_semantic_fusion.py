@@ -106,9 +106,15 @@ class SemanticFusionTests(unittest.TestCase):
     def test_defaults_expose_min_cos_and_alpha(self):
         self.assertEqual(SEM.DEFAULTS["min_cos"], 0.25)
         self.assertEqual(SEM.DEFAULTS["alpha"], 0.35)
+        self.assertEqual(SEM.DEFAULTS["dense_rrf_k"], 60)
+        self.assertIs(SEM.DEFAULTS["section_vectors"], False)
+        self.assertEqual(SEM.DEFAULTS["lex_gate"], "auto")
         cfg = SEM.config()
         self.assertEqual(cfg["min_cos"], 0.25)
         self.assertEqual(cfg["alpha"], 0.35)
+        self.assertEqual(cfg["dense_rrf_k"], 60)
+        self.assertIs(cfg["section_vectors"], False)
+        self.assertEqual(cfg["lex_gate"], "auto")
 
     def test_5a_approved_outranks_deprecated_under_semantic_fusion(self):
         # Deprecated v1 is #1 dense and #2 lex; Approved v2 is #1 lex and #5 dense.
@@ -138,9 +144,9 @@ class SemanticFusionTests(unittest.TestCase):
         sc_app = next(r[4] for r in ranked if r[0] == self.approved)
         sc_dep = next(r[4] for r in ranked if r[0] == self.deprecated)
         self.assertGreater(sc_app, sc_dep)
-        # Verify exact post-fusion formula: (lex + alpha*dense) * stale_mult
-        expected_app = (1.0 / 21) + 0.35 * (1.0 / 25)
-        expected_dep = ((1.0 / 22) + 0.35 * (1.0 / 21)) * 0.55
+        # Verify exact post-fusion formula: (lex + alpha*dense_k60) * stale_mult
+        expected_app = (1.0 / 21) + 0.35 * (1.0 / 65)
+        expected_dep = ((1.0 / 22) + 0.35 * (1.0 / 61)) * 0.55
         self.assertAlmostEqual(sc_app, expected_app, places=6)
         self.assertAlmostEqual(sc_dep, expected_dep, places=6)
 
@@ -294,12 +300,57 @@ class SemanticFusionTests(unittest.TestCase):
             SEM._rank_inproc(["retention"], npy_p, meta_p, "fake", min_cos=0.25)
         self.assertEqual(len(calls_b), 1)
 
-    def test_build_embeds_txt_and_excludes_json(self):
+    def test_build_embeds_txt_and_xlsx_and_excludes_json(self):
         try:
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
         txt_p = _write(self.root, "notes/email.txt", "Quarterly update\nConfirmed rollout schedule for teams.\n")
+        xlsx_p = os.path.join(self.root, "sheets/budget.xlsx")
+        os.makedirs(os.path.dirname(xlsx_p), exist_ok=True)
+        with zipfile.ZipFile(xlsx_p, "w") as zf:
+            zf.writestr("[Content_Types].xml", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '</Types>'
+            ))
+            zf.writestr("_rels/.rels", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                'Target="xl/workbook.xml"/></Relationships>'
+            ))
+            zf.writestr("xl/workbook.xml", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ))
+            zf.writestr("xl/_rels/workbook.xml.rels", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                'Target="worksheets/sheet1.xml"/></Relationships>'
+            ))
+            zf.writestr("xl/worksheets/sheet1.xml", (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Department</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>Forecast</t></is></c></row>'
+                '<row r="2"><c r="A2" t="inlineStr"><is><t>Engineering</t></is></c>'
+                '<c r="B2"><v>420000</v></c></row>'
+                '</sheetData></worksheet>'
+            ))
+        unindexed_xlsx = os.path.join(self.root, "unindexed_other.xlsx")
+        core.CFG.data["office_pdf"] = True
         core.build(self.c, verbose=False)
         SEM._MODEL_CACHE.clear()
 
@@ -316,8 +367,185 @@ class SemanticFusionTests(unittest.TestCase):
         _, meta_p = SEM.sidecar_paths()
         meta_paths = {rec[1] for rec in json.loads(meta_p.read_text())["docs"]}
         self.assertIn(txt_p, meta_paths)
+        self.assertIn(xlsx_p, meta_paths)
         self.assertNotIn(self.data_plain, meta_paths)
+        self.assertEqual(core.kind_of(xlsx_p), "doc")
+        self.assertEqual(core.kind_of(unindexed_xlsx), "data")
+        self.assertEqual(core.kind_of(self.data_plain), "data")
         self.assertEqual(res["docs"], len(meta_paths))
+
+    def test_rank_inproc_keeps_active_sha_copies_and_drops_archive(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        npy_p, meta_p = SEM.sidecar_paths()
+        act1 = os.path.join(self.root, "proj_a/same.md")
+        act2 = os.path.join(self.root, "proj_b/same.md")
+        arch = os.path.join(self.root, "archive/same.md")
+        np.save(npy_p, np.array([[0.99, 0.0], [0.95, 0.0], [0.90, 0.0]], dtype=np.float16))
+        meta_p.write_text(json.dumps({
+            "version": 2, "model": "fake", "dim": 2, "vec_doc": [0, 1, 2],
+            "docs": [
+                [1, arch, "same_sha", 100.0],
+                [2, act1, "same_sha", 100.0],
+                [3, act2, "same_sha", 100.0],
+            ],
+        }))
+        SEM._MEM_CACHE.clear()
+
+        class FakeModel:
+            @classmethod
+            def from_pretrained(cls, _m):
+                return cls()
+
+            def encode(self, texts):
+                return np.array([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+        with mock.patch.dict(sys.modules, {"model2vec": types.SimpleNamespace(StaticModel=FakeModel)}):
+            rows = SEM._rank_inproc(["retention"], npy_p, meta_p, "fake", min_cos=0.25)
+        self.assertEqual([r[0] for r in rows], [act1, act2])
+
+    def test_s1_preserves_multi_wording_lexical_margin(self):
+        # 5/5 unanimous lexical #1 (approved) beats a 1/5 lexical #2 (other) even when other is dense #1.
+        queries = ["q1", "q2", "q3", "q4", "q5"]
+
+        def fake_rank_raw(c, query, within="", since=None, all_terms=False):
+            if query == "q1":
+                return ([
+                    (self.approved, 100.0, 1, 1, [(0, "", "v2", 1)]),
+                    (self.other, 90.0, 1, 3, [(0, "", "other", 1)]),
+                ], False, query)
+            return ([(self.approved, 100.0, 1, 1, [(0, "", "v2", 1)])], False, query)
+
+        d_list = [
+            (self.other, 1.0 / 21, 0.90),
+            (self.approved, 1.0 / 28, 0.40),
+        ]
+        core.CFG.data["semantic"] = {"enabled": True, "alpha": 0.35, "dense_rrf_k": 60, "lex_gate": "off"}
+        with mock.patch.object(core, "_rank_raw", side_effect=fake_rank_raw), \
+                mock.patch.object(SEM, "is_active", return_value=True), \
+                mock.patch.object(SEM, "rank_queries", return_value=d_list):
+            ranked, _ = core.rank_many(self.c, queries, semantic=True)
+        self.assertEqual(ranked[0][0], self.approved)
+        self.assertGreater(ranked[0][4], ranked[1][4])
+
+    def test_s2_doc_text_strips_frontmatter_and_covers_deep_sections(self):
+        parts = ["---\ndoc_id: CANON-999\ntitle: Long Manual\nsecret_fm_marker: zzzfm\n---\n"]
+        for i in range(1, 11):
+            body = "FINAL_DEEP_MARKER_ISO17025 " if i == 10 else ""
+            parts.append(f"## Section {i}\n" + body + (f"Details about topic{i}. " * 25) + "\n")
+        long_p = _write(self.root, "canon/long.md", "\n".join(parts))
+        core.build(self.c, verbose=False)
+        did = self.c.execute("select id from docs where path=?", (long_p,)).fetchone()[0]
+        dt = SEM.doc_text(self.c, did, long_p)
+        self.assertNotIn("secret_fm_marker", dt)
+        self.assertIn("Section 10", dt)
+        self.assertIn("FINAL_DEEP_MARKER_ISO17025", dt)
+
+    def test_s3_section_vectors_v2_build_reuse_maxsim_and_v1_compat(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        # Long multi-section doc (> 2000 chars, >= 3 substantive sections) + short doc
+        secs = ["# Canon Reference\n"]
+        for i in range(1, 5):
+            marker = "DEEP_NEEDLE_METRIC" if i == 4 else f"GENERAL_TOPIC_{i}"
+            secs.append(f"## Part {i}\n" + (f"{marker} explanation text. " * 30) + "\n")
+        long_p = _write(self.root, "canon/multi.md", "\n".join(secs))
+        core.CFG.data["semantic"] = {"enabled": True, "alpha": 0.35, "section_vectors": True}
+        core.build(self.c, verbose=False)
+        core.load_docs(self.c)
+        SEM._MODEL_CACHE.clear()
+        SEM._MEM_CACHE.clear()
+
+        class FakeModel:
+            @classmethod
+            def from_pretrained(cls, _m):
+                return cls()
+
+            def encode(self, texts):
+                rows = []
+                for t in texts:
+                    # Only the section-4 vector (and a deep query) point along axis 1.
+                    if ("DEEP_NEEDLE_METRIC" in t and "Part 1:" not in t) or "deepneedle" in t:
+                        rows.append([0.0, 1.0])
+                    else:
+                        rows.append([1.0, 0.0])
+                return np.array(rows, dtype=np.float32)
+
+        with mock.patch.dict(sys.modules, {"model2vec": types.SimpleNamespace(StaticModel=FakeModel)}):
+            res1 = SEM.build(self.c, full=True, quiet=True)
+            npy_p, meta_p = SEM.sidecar_paths()
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            self.assertEqual(meta["version"], 2)
+            self.assertTrue(meta["section_vectors"])
+            self.assertEqual(res1["docs"], len(meta["docs"]))
+            self.assertGreater(len(meta["vec_doc"]), len(meta["docs"]))
+
+            # Deep query matches long_p via MaxSim in both _rank_inproc and rank_in_units
+            ranked = SEM._rank_inproc(["deepneedle"], npy_p, meta_p, "fake", min_cos=0.25)
+            self.assertEqual([r[0] for r in ranked], [long_p])
+            in_u = SEM.rank_in_units("deepneedle", [os.path.join(self.root, "canon")], top_n=5)
+            self.assertEqual(in_u, [long_p])
+
+            # Incremental rebuild reuses unchanged multi-vector slices without re-encoding
+            res2 = SEM.build(self.c, full=False, quiet=True)
+            self.assertEqual(res2["encoded"], 0)
+            self.assertEqual(res2["reused"], res1["docs"])
+            self.assertEqual(res2["vectors"], res1["vectors"])
+
+            # Legacy v1 meta.json (no vec_doc) still ranks cleanly
+            np.save(npy_p, np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float16))
+            meta_p.write_text(json.dumps({
+                "version": 1, "model": "fake", "dim": 2,
+                "docs": [[1, self.approved, "s1", 100.0], [2, long_p, "s2", 100.0]],
+            }))
+            SEM._MEM_CACHE.clear()
+            ranked_v1 = SEM._rank_inproc(["deepneedle"], npy_p, meta_p, "fake", min_cos=0.25)
+            self.assertEqual([r[0] for r in ranked_v1], [long_p])
+
+    def test_s4_lex_gate_must_fire_and_must_stay_silent(self):
+        # Single wording: lex #1 (approved) vs lex #2 (other, dense #1).
+        def fake_rank_raw(c, query, within="", since=None, all_terms=False):
+            return ([
+                (self.approved, 100.0, 1, 1, [(0, "", "v2", 1)]),
+                (self.other, 90.0, 1, 3, [(0, "", "other", 1)]),
+            ], False, query)
+
+        # Must-fire (small dense cosine gap 0.05 < 0.12): protect keeps approved #1; adaptive dampens alpha.
+        # Put approved at dense rank 40 so dense delta (0.35*(1/61-1/100)=0.00224) > lex delta (1/21-1/22=0.00216).
+        pad = [(f"/nonexistent/{i}.md", 0.01, 0.45) for i in range(38)]
+        d_small = [(self.other, 1.0 / 21, 0.55)] + pad + [(self.approved, 1.0 / 100, 0.50)]
+        # Must-stay-silent (large dense cosine gap 0.30 >= 0.12): challenger still wins in both modes.
+        d_large = [(self.other, 1.0 / 21, 0.80)] + pad + [(self.approved, 1.0 / 100, 0.50)]
+
+        with mock.patch.object(core, "_rank_raw", side_effect=fake_rank_raw), \
+                mock.patch.object(SEM, "is_active", return_value=True):
+            # protect: small gap -> approved stays #1
+            core.CFG.data["semantic"] = {"enabled": True, "alpha": 0.35, "dense_rrf_k": 60, "lex_gate": "protect"}
+            with mock.patch.object(SEM, "rank_queries", return_value=d_small):
+                ranked_p_fire, _ = core.rank_many(self.c, ["retention"], semantic=True)
+            self.assertEqual(ranked_p_fire[0][0], self.approved)
+
+            # protect: large gap -> dense challenger overtakes
+            with mock.patch.object(SEM, "rank_queries", return_value=d_large):
+                ranked_p_silent, _ = core.rank_many(self.c, ["retention"], semantic=True)
+            self.assertEqual(ranked_p_silent[0][0], self.other)
+
+            # adaptive: small gap -> alpha dampened to 0.4 * 0.35 = 0.14
+            core.CFG.data["semantic"] = {"enabled": True, "alpha": 0.35, "dense_rrf_k": 60, "lex_gate": "adaptive"}
+            with mock.patch.object(SEM, "rank_queries", return_value=d_small):
+                ranked_a_fire, _ = core.rank_many(self.c, ["q1", "q2"], semantic=True)
+            by_p = {r[0]: r[4] for r in ranked_a_fire}
+            self.assertAlmostEqual(by_p[self.approved], (1.0 / 21) + (0.35 * 0.4) * (1.0 / 100), places=6)
+
+            # adaptive: large gap -> full alpha preserved (0.35)
+            with mock.patch.object(SEM, "rank_queries", return_value=d_large):
+                ranked_a_silent, _ = core.rank_many(self.c, ["q1", "q2"], semantic=True)
+            by_p2 = {r[0]: r[4] for r in ranked_a_silent}
+            self.assertAlmostEqual(by_p2[self.approved], (1.0 / 21) + 0.35 * (1.0 / 100), places=6)
 
 
 class IdLinksPruningTests(unittest.TestCase):

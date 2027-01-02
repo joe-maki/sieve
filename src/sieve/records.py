@@ -264,10 +264,16 @@ def block(rs, wordings, result_paths, n=6, shown=None):
         flagged = sum(1 for m in mem if rs.recs[m].checks)
         out.append(f"   page {rs.ident(pg, 80)} · {len(mem)} records under it" + (f", {flagged} ⚑" if flagged else "")
                    + f"\n        {_short(r.page)}")
+    from . import catalog as CAT
     for rid in rest:
         r = rs.recs[rid]
         c = next(((p, ln) for p, ln in r.cites), None)
-        out.append(f"   {rs.ident(rid)}" + (f"\n        cites {_short(c[0])}" + (f":{c[1]}" if c[1] else "") if c else ""))
+        if c:
+            warn = CAT.early_cite_nuance_warning(c[0], c[1]) if c[1] and c[1] != "data" else ""
+            cite_tail = f"\n        cites {_short(c[0])}" + (f":{c[1]}" if c[1] else "") + (f"  {warn}" if warn else "")
+        else:
+            cite_tail = ""
+        out.append(f"   {rs.ident(rid)}" + cite_tail)
     more = len(pick) - len(rest) - len([p for p in shown_pages if p in pick])
     if more > 0:
         out.append(f"   … {more} more: scribe brief / scribe related ID")
