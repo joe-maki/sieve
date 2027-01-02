@@ -35,6 +35,10 @@ _AG_META = re.compile(
 # user records that hold text but are not the user asking something: hand-backs, notifications, injected context
 NOT_TURNS = ("<task-notification>", "<system-reminder>", "Another Claude session sent a message", "<agent-message",
              "[Request interrupted", "<local-command", "<command-", "Caveat:")
+# built-in markers identifying isolated eval-harness transcripts that must never enter live routes learning
+_EVAL_HARNESS_RE = re.compile(
+    r"(?:eval/\.cache/|/tmp/[A-Za-z0-9_.-]+-runners/|eval isolation:|--agent[\"']?\s+[\"']?eval-arm|\beval-arm\b)"
+)
 # names too common to count as a citation when the answer uses the bare file name
 GENERIC = {"readme.md", "handoff.md", "plan.md", "index.md", "report.md", "notes.md", "memory.md", "spec.md",
            "summary.md", "todo.md", "changelog.md", "claude.md", "agents.md", "skill.md", "results.md", "status.md"}
@@ -311,8 +315,8 @@ def _ag_tool_steps(name, args, cwd, exts):
 
 def read_transcript(path, docs, taint=None):
     """Find calls and opens in one transcript (Claude Code or Antigravity). `docs` maps indexed path -> (sha, mtime).
-    Returns (finds, tainted): each find a dict with its opens; tainted when `taint` matches a user message or a
-    tool call's input (the caller then drops the whole session)."""
+    Returns (finds, tainted): each find a dict with its opens; tainted when `taint` or built-in `_EVAL_HARNESS_RE`
+    matches a user message or a tool call's input (the caller then drops the whole session)."""
     project, session, sub = where(path)
     ag_path = is_antigravity_path(path)
     tr_label = f"{project}/{session}/{Path(path).name}" if ag_path else "/".join(Path(path).parts[-4 if sub else -2:])
@@ -320,6 +324,9 @@ def read_transcript(path, docs, taint=None):
     finds, turn, tainted, turns = [], None, False, 0
     pending = {}                           # Claude tool_use id -> finds/wides waiting for tool_result
     pending_ag = []                        # Antigravity FIFO: one list per tool_call waiting for GENERIC result
+
+    def is_tainted(text):
+        return bool((taint and taint.search(text)) or _EVAL_HARNESS_RE.search(text))
 
     def close():
         if not turn:
@@ -332,7 +339,7 @@ def read_transcript(path, docs, taint=None):
 
     def start_turn(ts, text):
         nonlocal turn, turns, tainted
-        if taint and taint.search(text):
+        if is_tainted(text):
             tainted = True
         close()
         turns += 1
@@ -398,7 +405,7 @@ def read_transcript(path, docs, taint=None):
                         continue
                     args = tc.get("args") if isinstance(tc.get("args"), dict) else (
                         tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {})
-                    if taint and taint.search(json.dumps(args)):
+                    if is_tainted(json.dumps(args)):
                         tainted = True
                     slot = []
                     apply_steps(_ag_tool_steps(tc.get("name") or "", args, cwd, exts), ts, slot)
@@ -439,7 +446,7 @@ def read_transcript(path, docs, taint=None):
                 if b.get("type") != "tool_use":
                     continue
                 inp = b.get("input") or {}
-                if taint and taint.search(json.dumps(inp)):
+                if is_tainted(json.dumps(inp)):
                     tainted = True
                 name = b.get("name")
                 if name == "Read":

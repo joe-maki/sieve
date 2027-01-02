@@ -591,6 +591,43 @@ class Routes(unittest.TestCase):
             core.CFG.data.pop("routes_show", None)
             routes._ROUTE_CACHE.clear()
 
+    def test_eval_harness_transcripts_auto_excluded(self):
+        # Even with no user routes_exclude config, isolated eval-harness transcripts are tainted and skipped
+        core.CFG.data.pop("routes_exclude", None)
+        ag_root = Path(self.d) / "antigravity-cli" / "brain"
+        ag_eval = ag_root / "eval-runner-1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        ag_eval.parent.mkdir(parents=True, exist_ok=True)
+        ag_eval.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso(1),
+             "content": "<USER_REQUEST>\nRun benchmark in /tmp/affordance-v2-runners/arm_a\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(2),
+             "tool_calls": [{"name": "mcp_sieve-scribe_sieve_find", "args": {"wordings": ["widget speed"]}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "created_at": iso(3), "content": ""},
+        ]))
+        ag_clean = ag_root / "clean-cli-1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        ag_clean.parent.mkdir(parents=True, exist_ok=True)
+        ag_clean.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": iso(1),
+             "content": "<USER_REQUEST>\nhow fast is the widget?\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(2),
+             "tool_calls": [{"name": "mcp_sieve-scribe_sieve_find", "args": {"wordings": ["widget speed"]}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "created_at": iso(3),
+             "content": f"{routes.tilde(self.A)}  (2026-12-01, 3 section hits)\n"},
+        ]))
+        # Claude transcripts: eval/.cache/ in tool input, eval-arm in user prompt, and eval isolation: in user prompt
+        self.tr("claude-cache").user("widget?").find(["widget speed"], [self.A]) \
+            .tool("Read", {"file_path": "/work/eval/.cache/corpus/doc.md"}).save()
+        self.tr("claude-arm").user("Running --agent eval-arm task").find(["widget speed"], [self.A]).save()
+        self.tr("claude-iso").user("eval isolation: read-only sandbox").find(["widget speed"], [self.A]).save()
+        self.tr("claude-clean").user("how fast is the widget?").find(["widget speed"], [self.A]).read(self.A).save()
+
+        core.CFG.data["routes_transcripts"] = [
+            os.path.join(self.projects, "*", "*.jsonl"),
+            str(ag_root / "*" / ".system_generated" / "logs" / "transcript_full.jsonl"),
+        ]
+        self.learn()
+        self.assertEqual({f["session"] for f in self.finds()}, {"clean-cli-1", "claude-clean"})
+
 
 if __name__ == "__main__":
     unittest.main()
